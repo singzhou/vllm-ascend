@@ -2,7 +2,8 @@ from collections.abc import Iterable
 
 import torch
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, process_eagle_weight
@@ -79,6 +80,27 @@ def align_draft_weights(model, projection, vllm_config):
 class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+        projection = getattr(self.model, "fc", None)
+        if vllm_config.use_v2_model_runner and isinstance(projection, ReplicatedLinear):
+            tp_size = get_tensor_model_parallel_world_size()
+            if (
+                tp_size > 1
+                and projection.output_size % tp_size == 0
+                and projection.quant_config is None
+                and vllm_config.quant_config is None
+            ):
+                # Project only this rank's output features, then restore the
+                # full hidden width for the draft context KV projection.
+                self.model.fc = ColumnParallelLinear(
+                    input_size=projection.input_size,
+                    output_size=projection.output_size,
+                    bias=False,
+                    gather_output=True,
+                    params_dtype=projection.params_dtype,
+                    prefix=projection.prefix,
+                    return_bias=False,
+                )
 
         config = self.config
         self.enable_confidence_head = bool(getattr(config, "enable_confidence_head", False))

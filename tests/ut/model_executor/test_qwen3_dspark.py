@@ -36,6 +36,51 @@ from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 class TestQwen3DSparkWeightLoading:
     """Tests for Qwen3 DSpark weight loading."""
 
+    @pytest.mark.parametrize(
+        ("tp_size", "use_v2", "quantized", "sharded"),
+        [(4, True, False, True), (1, True, False, False), (4, False, False, False), (4, True, True, False)],
+    )
+    def test_aux_projection_parallelism(self, tp_size, use_v2, quantized, sharded):
+        class ReplicatedProjection(nn.Module):
+            input_size = 20
+            output_size = 8
+            params_dtype = torch.bfloat16
+            prefix = "model.fc"
+            quant_config = object() if quantized else None
+
+        original = ReplicatedProjection()
+        replacement = nn.Linear(20, 8, bias=False)
+        config = SimpleNamespace(use_v2_model_runner=use_v2, quant_config=None)
+
+        def init_draft(instance, **kwargs):
+            nn.Module.__init__(instance)
+            instance.model = nn.Module()
+            instance.model.fc = original
+            instance.config = SimpleNamespace()
+
+        with (
+            patch.object(qwen3_dspark.Qwen3DSparkForCausalLM, "__init__", init_draft),
+            patch.object(qwen3_dspark, "ReplicatedLinear", ReplicatedProjection),
+            patch.object(qwen3_dspark, "get_tensor_model_parallel_world_size", return_value=tp_size),
+            patch.object(qwen3_dspark, "ColumnParallelLinear", return_value=replacement) as column_parallel,
+        ):
+            model = qwen3_dspark.AscendQwen3DSparkForCausalLM(vllm_config=config)
+
+        if sharded:
+            assert model.model.fc is replacement
+            column_parallel.assert_called_once_with(
+                input_size=20,
+                output_size=8,
+                bias=False,
+                gather_output=True,
+                params_dtype=torch.bfloat16,
+                prefix="model.fc",
+                return_bias=False,
+            )
+        else:
+            assert model.model.fc is original
+            column_parallel.assert_not_called()
+
     def test_rotates_only_fc_weights(self) -> None:
         """Post-processing rotates FC weights while preserving draft-owned vocab weights."""
         model_cls = qwen3_dspark.AscendQwen3DSparkForCausalLM

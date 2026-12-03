@@ -162,8 +162,10 @@ def test_forward_passes_virtual_pages_to_fa4(cache_functions):
     assert torch.all(output == 1)
 
 
-@pytest.mark.parametrize("paged", [False, True])
-def test_causal_fa4_keeps_ragged_offsets_and_exact_device_lengths(cache_functions, paged):
+@pytest.mark.parametrize(
+    ("paged", "capturing", "max_kv_len"), [(False, False, None), (True, True, None), (True, False, 129)]
+)
+def test_causal_fa4_keeps_ragged_offsets_and_exact_device_lengths(cache_functions, paged, capturing, max_kv_len):
     fa4 = MagicMock()
     context = SimpleNamespace()
     namespace = functions_from_source(
@@ -175,7 +177,8 @@ def test_causal_fa4_keeps_ragged_offsets_and_exact_device_lengths(cache_function
             _load_fa4=lambda: fa4,
             get_forward_context=lambda: context,
             _FA4_META_CACHE_ATTR="_ascend_fa4_meta_cache",
-            _EXTRA_CTX=SimpleNamespace(capturing=paged),
+            _EXTRA_CTX=SimpleNamespace(capturing=capturing),
+            cdiv=lambda value, unit: (value + unit - 1) // unit,
         ),
         object,
     )
@@ -189,14 +192,14 @@ def test_causal_fa4_keeps_ragged_offsets_and_exact_device_lengths(cache_function
     impl.value_cache = torch.empty_like(impl.key_cache) if paged else None
     offsets = torch.tensor([0, 2, 5, 5], dtype=torch.int32)
     lengths = torch.tensor([127, 129, 0] if paged else [2, 3, 0], dtype=torch.int32)
-    num_tokens = 8 if paged else 5
+    num_tokens = 8 if capturing else 5
     metadata = SimpleNamespace(
         causal=True,
         num_actual_tokens=num_tokens,
         max_query_len=4,
         query_start_loc=offsets,
         seq_lens=lengths,
-        block_tables=torch.tensor([[2, 3], [1, 0], [0, 0]], dtype=torch.int32),
+        block_tables=torch.tensor([[2, 3, 0, 1], [1, 0, 3, 2], [0, 0, 0, 0]], dtype=torch.int32),
     )
     query = torch.randn(num_tokens, 4, 256)
     key = torch.randn(num_tokens, 2, 256)
@@ -205,7 +208,7 @@ def test_causal_fa4_keeps_ragged_offsets_and_exact_device_lengths(cache_function
     fa4.flash_attn_varlen_func.side_effect = lambda *args, **kwargs: torch.ones_like(query)
 
     for _ in range(2):
-        impl.forward_fused_infer_attention(query, key, value, metadata, output)
+        impl.forward_fused_infer_attention(query, key, value, metadata, output, max_kv_len=max_kv_len)
     fa4.get_scheduler_metadata.assert_called_once()
     for call in (fa4.get_scheduler_metadata.call_args, fa4.flash_attn_varlen_func.call_args):
         assert call.kwargs["causal"]
@@ -213,7 +216,11 @@ def test_causal_fa4_keeps_ragged_offsets_and_exact_device_lengths(cache_function
         assert call.kwargs.get("cu_seqlens_k") is (None if paged else offsets)
         assert call.kwargs["seqused_k"] is (lengths if paged else None)
         assert call.kwargs["max_seqlen_q"] == 4
-        assert call.kwargs["max_seqlen_k"] == (256 if paged else 4)
+        expected_max_k = (256 if max_kv_len else 512) if paged else 4
+        assert call.kwargs["max_seqlen_k"] == expected_max_k
+    if paged:
+        expected_pages = metadata.block_tables[:, : expected_max_k // 128]
+        torch.testing.assert_close(fa4.flash_attn_varlen_func.call_args.kwargs["page_table"], expected_pages)
     assert torch.all(output[:5] == 1)
     assert torch.all(output[5:] == 0)
 

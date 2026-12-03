@@ -155,7 +155,8 @@ def test_builder_requires_parallel_drafting_and_loads_fa4():
         load.assert_called_once()
 
 
-def test_target_builder_uses_fa4_causal_mask():
+@pytest.mark.parametrize("num_prefills", [0, 1])
+def test_target_builder_uses_fa4_causal_mask(num_prefills):
     builder = AscendFA4TargetMetadataBuilder.__new__(AscendFA4TargetMetadataBuilder)
     builder.pcp_enabled = False
     builder.kv_cache_spec = None
@@ -167,6 +168,7 @@ def test_target_builder_uses_fa4_causal_mask():
         num_reqs=1,
         num_actual_tokens=2,
         max_query_len=2,
+        max_seq_len=129,
         query_start_loc=offsets,
         query_start_loc_cpu=offsets,
         seq_lens=torch.tensor([129], dtype=torch.int32),
@@ -175,12 +177,18 @@ def test_target_builder_uses_fa4_causal_mask():
         attn_state=None,
     )
 
-    with patch.object(builder, "_split_decodes_and_prefills", return_value=(1, 0, 2, 0)):
+    decode_tokens = 0 if num_prefills else 2
+    with patch.object(
+        builder,
+        "_split_decodes_and_prefills",
+        return_value=(1 - num_prefills, num_prefills, decode_tokens, 2 - decode_tokens),
+    ):
         metadata = builder.build(0, common)
 
     builder.attn_mask_builder.get_attention_mask.assert_not_called()
     assert metadata.attn_mask is None
     assert metadata.seq_lens is common.seq_lens
+    assert metadata.max_kv_len == (129 if num_prefills else None)
 
 
 def test_virtual_page_table_is_shared_within_one_forward_only():

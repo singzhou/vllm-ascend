@@ -24,11 +24,14 @@ IDs without repacking the shared cache, preserving cache-group isolation.
 """
 
 import importlib
+from dataclasses import dataclass
 from types import ModuleType
+from typing import Any
 
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionType
 
 import vllm_ascend.envs as envs_ascend
@@ -208,6 +211,7 @@ class AscendFA4Impl(AscendAttentionBackendImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
         kv_cache=None,
+        max_kv_len: int | None = None,
     ):
         causal = attn_metadata.causal
         if causal and not self.supports_causal_fa4:
@@ -233,16 +237,19 @@ class AscendFA4Impl(AscendAttentionBackendImpl):
             block_table = attn_metadata.block_tables
             if block_table.shape[0] < num_reqs:
                 raise RuntimeError("FA4 block table has fewer rows than requests.")
+            block_table = block_table[:num_reqs]
+            block_size = self.key_cache.shape[1]
+            if max_kv_len:
+                block_table = block_table[:, : cdiv(max_kv_len, block_size)]
             # FA4's kernel uses a packed row stride derived from max_seqlen_k.
             if (causal or self.sliding_window is not None) and not self.key_cache.is_contiguous():
                 context = get_forward_context()
             key, value, block_table = _fa4_cache_views(
                 self.key_cache,
                 self.value_cache,
-                block_table[:num_reqs],
+                block_table,
                 forward_context=context,
             )
-            block_size = self.key_cache.shape[1]
             max_seqlen_k = block_table.shape[1] * block_size
         else:
             if not causal or key is None or value is None:
@@ -363,8 +370,14 @@ class AscendFA4WindowBackend(AscendFA4Backend):
         return AscendFA4WindowMetadataBuilder
 
 
+@dataclass
+class AscendFA4TargetMetadata(AscendMetadata):
+    max_kv_len: int | None = None
+
+
 class AscendFA4TargetMetadataBuilder(AscendAttentionMetadataBuilder):
     requires_attention_mask = False
+    metadata_cls = AscendFA4TargetMetadata
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
@@ -373,6 +386,20 @@ class AscendFA4TargetMetadataBuilder(AscendAttentionMetadataBuilder):
 
     def _select_seq_lens(self, common_attn_metadata: AscendCommonAttentionMetadata) -> torch.Tensor:
         return common_attn_metadata.seq_lens
+
+    def _build_backend_metadata(
+        self,
+        common_attn_metadata: AscendCommonAttentionMetadata,
+        *,
+        block_table: torch.Tensor | None,
+        query_lens: torch.Tensor,
+        seq_lens: torch.Tensor,
+        num_decodes: int,
+        num_prefills: int,
+    ) -> dict[str, Any]:
+        # Upstream computes this upper bound on the host. Retain the full
+        # table for decode graphs whose eventual KV lengths are unknown.
+        return {"max_kv_len": common_attn_metadata.max_seq_len if num_prefills else None}
 
     def _build_fia_seq_inputs(self, common_attn_metadata, num_reqs, query_start_loc_cpu, seq_lens, block_table):
         return common_attn_metadata.query_start_loc[: num_reqs + 1], None, None, seq_lens, block_table
@@ -383,7 +410,15 @@ class AscendFA4TargetImpl(AscendFA4Impl):
 
     def forward_impl(self, query, key, value, kv_cache, attn_metadata, output):
         with attention_transfer_window():
-            return self.forward_fused_infer_attention(query, key, value, attn_metadata, output, kv_cache)
+            return self.forward_fused_infer_attention(
+                query,
+                key,
+                value,
+                attn_metadata,
+                output,
+                kv_cache,
+                max_kv_len=None if _EXTRA_CTX.capturing else attn_metadata.max_kv_len,
+            )
 
 
 class AscendFA4TargetBackend(AscendFA4Backend):

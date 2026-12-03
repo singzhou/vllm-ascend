@@ -172,6 +172,7 @@ def test_fa4_causal_ragged_replay_after_rejection(max_query_len, pages_per_req, 
     def set_batch(query_offsets, kv_lengths, page_ids):
         for buffer, data in ((offsets, query_offsets), (lengths, kv_lengths), (table, page_ids)):
             buffer.copy_(torch.tensor(data, device=query.device, dtype=torch.int32))
+        metadata.max_kv_len = max(kv_lengths)
 
     def run(capturing=False):
         with (
