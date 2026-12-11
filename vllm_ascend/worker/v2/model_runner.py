@@ -74,7 +74,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     fill_mxfp_v_scale_cache,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.fa4_v1 import AscendFA4Backend
+from vllm_ascend.attention.fa4_v1 import AscendFA4Backend, AscendFA4TargetBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -200,6 +200,7 @@ class NPUModelRunner(GPUModelRunner):
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
+        self.use_fa4_target = False
         self._target_uses_flashmla = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
@@ -667,12 +668,14 @@ class NPUModelRunner(GPUModelRunner):
                 ]
                 for groups in self.attn_groups
             ]
-        self.use_fia = any(
-            (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
-            and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
+        target_backends = {
+            group.backend
             for groups in self.attn_groups
             for group in groups
-        )
+            if any(layer_name not in draft_layer_names for layer_name in group.layer_names)
+        }
+        self.use_fia = bool(target_backends & {AscendAttentionBackend, AscendMLABackend})
+        self.use_fa4_target = AscendFA4TargetBackend in target_backends
 
         self.kvpp = KVPPRuntime.create_from_kv_cache(
             vllm_config=self.vllm_config,
@@ -1101,7 +1104,11 @@ class NPUModelRunner(GPUModelRunner):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
 
-        if batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager:
+        if (
+            batch_desc.cg_mode == CUDAGraphMode.FULL
+            and not adaptive_verification_manager
+            and (self.use_fia or not self.use_fa4_target)
+        ):
             # This is only required for vllm-ascend.
             query_start_loc_np, num_reqs_padded = self._pad_query_start_loc_for_fia(
                 num_tokens_after_padding,

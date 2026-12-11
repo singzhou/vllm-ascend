@@ -23,5 +23,6 @@ cache entries are bypassed, so the first startup after upgrading may recompile.
 | Environment variable | Value | Effect |
 | --- | --- | --- |
 | `VLLM_ASCEND_FA4_DRAFT_ATTN` | `0` (default), `1` | Select FA4 at `1` for compatible DSpark, DFlash and DFlash2 draft attention layers, including sliding windows. |
+| `VLLM_ASCEND_FA4_TARGET_ATTN` | `0` (default), `1` | Select causal FA4 at `1` for Qwen3.5-family target full attention with a head size of 256. |
 
-FA4 needs `flash_attn_npu_4` with `get_scheduler_metadata` and `flash_attn_varlen_func`, and an unquantized NHD KV cache.
+FA4 needs `flash_attn_npu_4` with `get_scheduler_metadata` and `flash_attn_varlen_func`, and an unquantized NHD KV cache. The target and draft settings can be enabled independently.

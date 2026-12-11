@@ -529,7 +529,10 @@ class NPUPlatform(Platform):
 
     @classmethod
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
-        for name in ("VLLM_ASCEND_FA4_DRAFT_ATTN",):
+        for name in (
+            "VLLM_ASCEND_FA4_DRAFT_ATTN",
+            "VLLM_ASCEND_FA4_TARGET_ATTN",
+        ):
             envs_vllm.environment_variables.setdefault(name, envs_ascend.env_variables[name])
 
         # Adapt the global patch here.

@@ -15,7 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-"""FA4 AICPU tiling for parallel drafting.
+"""FA4 AICPU tiling for parallel drafting and causal verification.
 
 Metadata and attention are captured together so replay reads the rejected-token
 adjusted KV lengths on device. Physical page strides are encoded in FA4 page
@@ -148,6 +148,9 @@ class AscendFA4MetadataBuilder(AscendAttentionMetadataBuilder):
         query_start_loc = m.query_start_loc[: m.num_reqs + 1]
         seq_lens = m.seq_lens[: m.num_reqs]
         max_query_len = m.max_query_len or 1
+        if self.role == "target" and self.speculative_config and self.speculative_config.enable_adaptive_verification:
+            # AV can redistribute the CPU schedule across requests on device.
+            max_query_len = max(max_query_len, self.vllm_config.uniform_decode_query_len)
         return self.metadata_cls(
             num_actual_tokens=m.num_actual_tokens,
             block_tables=m.block_table_tensor[: m.num_reqs],
@@ -310,3 +313,17 @@ class AscendFA4Backend(AscendAttentionBackend):
     @staticmethod
     def get_builder_cls() -> type[AscendFA4MetadataBuilder]:
         return AscendFA4MetadataBuilder
+
+
+class AscendFA4TargetMetadataBuilder(AscendFA4MetadataBuilder):
+    role = "target"
+
+
+class AscendFA4TargetBackend(AscendFA4Backend):
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return True
+
+    @staticmethod
+    def get_builder_cls() -> type[AscendFA4TargetMetadataBuilder]:
+        return AscendFA4TargetMetadataBuilder
