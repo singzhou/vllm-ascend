@@ -74,6 +74,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     fill_mxfp_v_scale_cache,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.fa4_v1 import AscendFA4Backend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -658,6 +659,14 @@ class NPUModelRunner(GPUModelRunner):
         # layers. Building them with target lengths submits unused schedules.
         if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
+            self.attn_groups = [
+                [
+                    group
+                    for group in groups
+                    if group.backend is not AscendFA4Backend or not draft_layer_names.issuperset(group.layer_names)
+                ]
+                for groups in self.attn_groups
+            ]
         self.use_fia = any(
             (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
             and any(layer_name not in draft_layer_names for layer_name in group.layer_names)

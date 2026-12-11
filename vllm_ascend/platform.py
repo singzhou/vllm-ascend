@@ -32,6 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
+from vllm_ascend import envs as envs_ascend
 from vllm_ascend.ascend_config import (
     KVPPConfig,
     StairConfig,
@@ -528,6 +529,9 @@ class NPUPlatform(Platform):
 
     @classmethod
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
+        for name in ("VLLM_ASCEND_FA4_DRAFT_ATTN",):
+            envs_vllm.environment_variables.setdefault(name, envs_ascend.env_variables[name])
+
         # Adapt the global patch here.
         from vllm_ascend.utils import adapt_patch
 
