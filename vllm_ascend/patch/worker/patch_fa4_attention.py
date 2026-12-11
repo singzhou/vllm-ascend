@@ -9,11 +9,12 @@ from vllm.model_executor.layers.attention import attention
 from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend import envs
-from vllm_ascend.attention.fa4_v1 import AscendFA4Backend
+from vllm_ascend.attention.fa4_v1 import AscendFA4Backend, AscendFA4TargetBackend
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 _original_get_attn_backend = attention.get_attn_backend
 _DRAFT_METHOD_BY_TAG = {"dspark_head": "dspark", "dflash_head": "dflash"}
+_QWEN_GDN_MODEL_TYPES = {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}
 
 
 def _get_fa4_backend(head_size, dtype, kv_cache_dtype, **kwargs):
@@ -40,6 +41,7 @@ def _get_fa4_backend(head_size, dtype, kv_cache_dtype, **kwargs):
 
     # vLLM memoizes backend selection without the loading role. Resolve the
     # opt-in route before that cache so a causal draft cannot reuse the target.
+    model = config.model_config
     spec = config.speculative_config
     tag = backends.model_tag
     draft_method = _DRAFT_METHOD_BY_TAG.get(tag)
@@ -51,6 +53,16 @@ def _get_fa4_backend(head_size, dtype, kv_cache_dtype, **kwargs):
             and head_size in (128, 256)
         ):
             return AscendFA4Backend
+    elif (
+        tag == "backbone"
+        and envs.VLLM_ASCEND_FA4_TARGET_ATTN
+        and model is not None
+        and model.hf_text_config.model_type in _QWEN_GDN_MODEL_TYPES
+        and not getattr(model, "rswa_window", None)
+        and head_size == 256
+        and not kwargs.get("has_sliding_window")
+    ):
+        return AscendFA4TargetBackend
     return None
 
 

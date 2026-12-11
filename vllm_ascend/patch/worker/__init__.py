@@ -38,7 +38,7 @@ import vllm_ascend.patch.worker.patch_bind_kv_cache  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-    if envs.VLLM_ASCEND_FA4_DRAFT_ATTN:
+    if envs.VLLM_ASCEND_FA4_DRAFT_ATTN or envs.VLLM_ASCEND_FA4_TARGET_ATTN:
         from vllm_ascend.patch.worker.patch_fa4_attention import install_fa4_selector
 
         install_fa4_selector()

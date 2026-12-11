@@ -90,6 +90,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     # MRV2 parallel drafting FA4 on Ascend A2/A3. 0 (default) uses normal
     # backend selection, 1 selects FA4. Non-sensitive.
     "VLLM_ASCEND_FA4_DRAFT_ATTN": lambda: _bool_env("VLLM_ASCEND_FA4_DRAFT_ATTN", False),
+    # Use causal FA4 for compatible Qwen GDN target layers. 0 (default) or 1. Non-sensitive.
+    "VLLM_ASCEND_FA4_TARGET_ATTN": lambda: _bool_env("VLLM_ASCEND_FA4_TARGET_ATTN", False),
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
