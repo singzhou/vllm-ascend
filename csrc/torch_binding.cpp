@@ -52,6 +52,8 @@
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/attn_res_fwd/attn_res_fwd_torch_adpt.h"
+#include "attention/dcut_recurrent_gated_delta_rule/dcut_recurrent_gated_delta_rule_torch_adpt.h"
+#include "moe/dcut_causal_conv1d/dcut_causal_conv1d_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
 #include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
@@ -2904,6 +2906,34 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.def(
+        "npu_dcut_causal_conv1d(Tensor(a!) output, Tensor x, "
+        "                         Tensor weight, Tensor(b!) conv_state, "
+        "                         Tensor? bias=None, "
+        "                         Tensor? query_start_loc=None, "
+        "                         Tensor? cache_indices=None, "
+        "                         Tensor? num_accepted_tokens=None, "
+        "                         int activation_mode=0, "
+        "                         int pad_slot_id=-1) -> Tensor(a!)");
+    ops.impl("npu_dcut_causal_conv1d", torch::kPrivateUse1, &vllm_ascend::npu_dcut_causal_conv1d);
+
+    ops.def(
+        "npu_dcut_recurrent_gated_delta_rule(Tensor query, "
+        "                                    Tensor key, "
+        "                                    Tensor value, "
+        "                                    Tensor(a!) state, "
+        "                                    *, "
+        "                                    Tensor? beta=None, "
+        "                                    float? scale=None, "
+        "                                    Tensor? query_start_loc=None, "
+        "                                    Tensor? ssm_state_indices=None, "
+        "                                    Tensor? num_accepted_tokens=None, "
+        "                                    Tensor? g=None, "
+        "                                    Tensor? gk=None, "
+        "                                    bool zero_padded_output=False) -> Tensor");
+    ops.impl("npu_dcut_recurrent_gated_delta_rule", torch::kPrivateUse1,
+             &vllm_ascend::npu_dcut_recurrent_gated_delta_rule);
+
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
