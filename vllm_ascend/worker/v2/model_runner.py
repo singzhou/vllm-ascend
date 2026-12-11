@@ -77,6 +77,12 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa4_v1 import AscendFA4Backend, AscendFA4TargetBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.gdn_attn_builder import (
+    AscendGDNAttentionBackend,
+    AscendGDNFusedAttentionBackend,
+    AscendGDNHostMetadataBackend,
+)
+from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -201,6 +207,7 @@ class NPUModelRunner(GPUModelRunner):
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
         self.use_fa4_target = False
+        self._skip_fa4_cpu_length_sync = False
         self._target_uses_flashmla = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
@@ -651,8 +658,6 @@ class NPUModelRunner(GPUModelRunner):
         ):
             self.kv_connector = MambaCopyKVConnector(self.kv_connector, copy_mamba_state)
 
-        self.initialize_spec_cpu_length_sync()
-
         # Only target-model layers determine whether FIA is in use. This flag
         # is used for adaptive verification handling.
         draft_layer_names: set[str] = getattr(self.speculator, "draft_attn_layer_names", set())
@@ -676,6 +681,21 @@ class NPUModelRunner(GPUModelRunner):
         }
         self.use_fia = bool(target_backends & {AscendAttentionBackend, AscendMLABackend})
         self.use_fa4_target = AscendFA4TargetBackend in target_backends
+        self.initialize_spec_cpu_length_sync()
+        self._skip_fa4_cpu_length_sync = (
+            self.use_fa4_target
+            and target_backends
+            <= {
+                AscendFA4TargetBackend,
+                AscendGDNAttentionBackend,
+                AscendGDNFusedAttentionBackend,
+                AscendGDNHostMetadataBackend,
+                AscendGDNRecoverSSMAttentionBackend,
+            }
+            and self._fa4_draft_uses_device_lengths()
+        )
+        if self._skip_fa4_cpu_length_sync:
+            logger.info("FA4 target and draft attention use device KV lengths without a CPU snapshot.")
 
         self.kvpp = KVPPRuntime.create_from_kv_cache(
             vllm_config=self.vllm_config,
@@ -1477,12 +1497,28 @@ class NPUModelRunner(GPUModelRunner):
             for backend in draft_backends
         )
 
+    def _fa4_draft_uses_device_lengths(self) -> bool:
+        parallel = self.parallel_config
+        if (
+            self.speculator is None
+            or self.sync_spec_pp_cpu_counts
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or self.vllm_config.kv_transfer_config is not None
+            or self.ascend_config.sparse_kv_offload_config.enabled
+            or self.ascend_config.kvpp_config.size != 1
+        ):
+            return False
+        draft_groups = [group for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
+        return bool(draft_groups) and all(group.backend is AscendFA4Backend for group in draft_groups)
+
     def _can_skip_spec_cpu_length_sync(self) -> bool:
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
             return False
 
-        if is_deepseek_v41(self.model_config.hf_config):
+        if getattr(self, "_skip_fa4_cpu_length_sync", False) or is_deepseek_v41(self.model_config.hf_config):
             return True
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)
