@@ -17,3 +17,11 @@ cache entries are bypassed, so the first startup after upgrading may recompile.
 **Note:** Some environment variables are being migrated to `--additional-config` options. These environment variables are still supported during the migration period, and it is recommended to use `--additional-config` for new deployments. See [Additional Configuration](additional_config.md) for details.
 
 {{ include_code('vllm_ascend/envs.py', start_after='begin-env-vars-definition', end_before='end-env-vars-definition') }}
+
+## FA4 on Ascend A2 and A3
+
+| Environment variable | Value | Effect |
+| --- | --- | --- |
+| `VLLM_ASCEND_FA4_DRAFT_ATTN` | `0` (default), `1` | Select FA4 at `1` for compatible DSpark, DFlash and DFlash2 draft attention layers, including sliding windows. |
+
+FA4 needs `flash_attn_npu_4` with `get_scheduler_metadata` and `flash_attn_varlen_func`, and an unquantized NHD KV cache.
