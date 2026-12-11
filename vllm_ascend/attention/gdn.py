@@ -29,6 +29,7 @@ from fla_npu.ops.ascendc import (
 from torch import nn
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
@@ -39,6 +40,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend import envs
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -685,6 +687,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # fused API receives strided views; fallback inputs remain contiguous.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
+        use_dcut = (
+            use_upstream_recurrent
+            and attn_metadata.spec_decode_metadata.use_upstream_conv
+            and not use_recoverssm
+            and envs.VLLM_ASCEND_ENABLE_GDN_DCUT
+            and mixed_qkv.dtype == torch.bfloat16
+            and ssm_state.dtype in (torch.bfloat16, torch.float32)
+            and self_kv_cache[0][0].is_contiguous()
+            and ssm_state[0].is_contiguous()
+            and get_current_hardware_profile().supports(HardwareCapability.GDN_DCUT)
+        )
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
         fuse_recurrent = (
             # The upstream fallback consumes preprocessed gate/beta and Q/K.
@@ -730,24 +743,40 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
             spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
             output_spec = torch.empty_like(mixed_qkv_spec)
-            conv_update = (
-                causal_conv1d_update_varlen
-                if attn_metadata.spec_decode_metadata.use_upstream_conv
-                else causal_conv1d_update
-            )
-            output_spec = conv_update(
-                mixed_qkv_spec,
-                self_kv_cache[0],
-                conv_weights_T,
-                bias=self.conv1d.bias,
-                activation="silu" if self.activation else None,
-                conv_state_indices=_normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices),
-                num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
-                query_start_loc=spec_query_start_loc_device,
-                max_query_len=self.num_spec + 1,
-                null_block_id=0,
-                out=output_spec,
-            )
+            cache_indices = _normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices)
+            if use_dcut:
+                logger.info_once("Using DCut convolution and recurrent updates for adaptive GDN verification.")
+                torch.ops._C_ascend.npu_dcut_causal_conv1d(
+                    output_spec,
+                    mixed_qkv_spec,
+                    conv_weights_T,
+                    conv_state=self_kv_cache[0],
+                    bias=self.conv1d.bias,
+                    query_start_loc=spec_query_start_loc_device,
+                    cache_indices=cache_indices,
+                    num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
+                    activation_mode=1 if self.activation else 0,
+                    pad_slot_id=PAD_SLOT_ID,
+                )
+            else:
+                conv_update = (
+                    causal_conv1d_update_varlen
+                    if attn_metadata.spec_decode_metadata.use_upstream_conv
+                    else causal_conv1d_update
+                )
+                output_spec = conv_update(
+                    mixed_qkv_spec,
+                    self_kv_cache[0],
+                    conv_weights_T,
+                    bias=self.conv1d.bias,
+                    activation="silu" if self.activation else None,
+                    conv_state_indices=cache_indices,
+                    num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
+                    query_start_loc=spec_query_start_loc_device,
+                    max_query_len=self.num_spec + 1,
+                    null_block_id=0,
+                    out=output_spec,
+                )
             mixed_qkv_spec = output_spec
 
         # A head-sharded layer already sees every request in causal order.
@@ -978,7 +1007,21 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 if not fuse_recurrent:
                     query_spec = l2norm_fwd(query_spec)
                     key_spec = l2norm_fwd(key_spec)
-                if use_upstream_recurrent:
+                if use_dcut:
+                    core_attn_out_spec = torch.ops._C_ascend.npu_dcut_recurrent_gated_delta_rule(
+                        query_spec.squeeze(0),
+                        key_spec.squeeze(0),
+                        value_spec.squeeze(0),
+                        ssm_state,
+                        g=g_spec.squeeze(0),
+                        beta=beta_spec.squeeze(0),
+                        scale=key_spec.shape[-1] ** -0.5,
+                        query_start_loc=spec_causal_conv1d_meta.query_start_loc,
+                        ssm_state_indices=spec_state_indices_tensor.contiguous(),
+                        num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
+                        zero_padded_output=True,
+                    ).unsqueeze(0)
+                elif use_upstream_recurrent:
                     # The native packed-index API bounds accepted_prev by the
                     # current query length. Reuse vLLM's strided state-table API
                     # for adaptive graphs, whose next query may be only one token.

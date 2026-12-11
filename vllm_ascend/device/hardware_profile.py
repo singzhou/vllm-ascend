@@ -89,6 +89,7 @@ class HardwareCapability(Enum):
     # Model eligibility is checked separately by the attention selector.
     FLASH_ATTN_NPU_3 = auto()
     FLASH_ATTN_NPU_4 = auto()
+    GDN_DCUT = auto()
     # QFA INT8 paged attention (quant_flash_attn, quant_mode=12): the fused
     # INT8 GQA operator only ships kernels for the A2/A3 arches.
     QFA_INT8_PAGED_ATTENTION = auto()
@@ -447,6 +448,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.FLASH_ATTN_NPU_4,
+                HardwareCapability.GDN_DCUT,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
@@ -480,6 +482,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.FLASH_ATTN_NPU_4,
+                HardwareCapability.GDN_DCUT,
                 HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
