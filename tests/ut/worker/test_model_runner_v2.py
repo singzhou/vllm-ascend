@@ -33,6 +33,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_v_scale_cache_shape,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.fa4_v1 import AscendFA4Backend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
@@ -2689,6 +2690,32 @@ def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
     for i, req_id in enumerate(batch.req_ids):
         index = runner.req_states.req_id_to_index[req_id]
         assert runner.input_buffers.seq_lens_cpu[i] == before[index] + output.num_scheduled_tokens[req_id]
+
+
+@pytest.mark.parametrize("unsupported", [None, "pp", "pcp", "dcp", "transfer", "offload", "kvpp", "mixed", "empty"])
+def test_fa4_draft_device_length_policy(unsupported):
+    runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
+    runner.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=2 if unsupported == "pp" else 1,
+        prefill_context_parallel_size=2 if unsupported == "pcp" else 1,
+        decode_context_parallel_size=2 if unsupported == "dcp" else 1,
+    )
+    runner.vllm_config.kv_transfer_config = object() if unsupported == "transfer" else None
+    runner.ascend_config.sparse_kv_offload_config.enabled = unsupported == "offload"
+    runner.ascend_config.kvpp_config.size = 2 if unsupported == "kvpp" else 1
+    draft_backends = [] if unsupported == "empty" else [AscendFA4Backend]
+    if unsupported == "mixed":
+        draft_backends.append(AscendAttentionBackend)
+    runner.speculator = SimpleNamespace(attn_groups=[[SimpleNamespace(backend=backend) for backend in draft_backends]])
+
+    expected = unsupported is None
+    assert runner._fa4_draft_uses_device_lengths() is expected
+    if expected:
+        runner._skip_fa4_cpu_length_sync = True
+        runner._copy_num_computed_tokens_to_cpu()
+        runner._update_seq_lens_cpu(output, batch.req_ids)
+        runner.num_computed_tokens_event.record.assert_not_called()
+        runner.num_computed_tokens_event.synchronize.assert_not_called()
 
 
 def _device_length_runner(model_type="glm_moe_dsa"):
