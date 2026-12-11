@@ -15,6 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManag
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.fa4_v1 import AscendFA4Backend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
@@ -101,8 +102,11 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
         attn_backend = list(self.speculator.attn_backends.values())[0]
-        if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
-            # Length preparation and FlashAttn tiling run inside the graph,
+        if all(
+            backend in (AscendFlashAttentionBackend, AscendFA4Backend)
+            for backend in self.speculator.attn_backends.values()
+        ):
+            # Length preparation and attention tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
