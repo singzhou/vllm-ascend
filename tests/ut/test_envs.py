@@ -79,6 +79,7 @@ class TestEnvVariables(TestBase):
             "COMPILE_CUSTOM_KERNELS": True,
             "VERBOSE": False,
             "VLLM_ASCEND_FA4_DRAFT_ATTN": False,
+            "VLLM_ASCEND_FA4_TARGET_ATTN": False,
         }
         # Fail loudly if a boolean variable is added without covering it here.
         self.assertEqual(set(expected_defaults), self.boolean_vars)
