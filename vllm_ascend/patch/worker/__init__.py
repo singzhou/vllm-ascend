@@ -18,6 +18,7 @@
 from vllm.triton_utils import HAS_TRITON
 
 import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
+from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 # patch_ascend_ops rebinds causal_conv1d to the AscendC wrappers and
@@ -37,6 +38,10 @@ import vllm_ascend.patch.worker.patch_bind_kv_cache  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+    if envs.VLLM_ASCEND_FA4_DRAFT_ATTN:
+        from vllm_ascend.patch.worker.patch_fa4_attention import install_fa4_selector
+
+        install_fa4_selector()
     import vllm_ascend.patch.worker.patch_qwen3_5  # noqa
     import vllm_ascend.patch.worker.patch_qwen3_dflash  # noqa
     import vllm_ascend.patch.worker.patch_qwen3vl  # noqa

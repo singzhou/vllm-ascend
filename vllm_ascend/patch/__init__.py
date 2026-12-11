@@ -28,6 +28,12 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * worker/patch_fa4_attention.py:
+#   Target: The selector used to construct vLLM's standard Attention layer.
+#   Why: The cached upstream selector has no draft/target loading-role key.
+#   How: Resolve opt-in FA4 before the cache; use the standard selector otherwise.
+#   Future plan: Use upstream platform routing when it carries the loading role.
+# --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
