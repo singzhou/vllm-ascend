@@ -533,6 +533,7 @@ class NPUPlatform(Platform):
         for name in (
             "VLLM_ASCEND_FA4_DRAFT_ATTN",
             "VLLM_ASCEND_FA4_TARGET_ATTN",
+            "VLLM_ASCEND_ENABLE_ADAPTIVE_GDN_FLA",
         ):
             envs_vllm.environment_variables.setdefault(name, envs_ascend.env_variables[name])
 
