@@ -408,9 +408,13 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
     )
 
 
-@pytest.mark.parametrize("speculative,adaptive", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "speculative,adaptive,adaptive_fla",
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+)
 @pytest.mark.parametrize("recover", [False, True])
-def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
+def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, adaptive_fla, recover):
+    use_upstream = adaptive and not adaptive_fla
     layer = _make_layer()
     layer.use_gdn_recoverssm = recover
     if recover:
@@ -436,15 +440,18 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
             num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32),
         ),
         actual_seq_lengths=torch.tensor([0, 2, 2], dtype=torch.int32),
-        use_upstream_recurrent=adaptive,
-        use_upstream_conv=adaptive,
+        use_upstream_recurrent=use_upstream,
+        use_upstream_conv=use_upstream,
+        use_native_2d_state_indices=adaptive_fla,
     )
     if adaptive:
         metadata.spec_state_indices_tensor = torch.arange(1, 9, dtype=torch.int32).reshape(2, 4)
         conv_metadata = metadata.spec_decode_metadata.spec_causal_conv1d
         conv_metadata.query_start_loc = torch.tensor([0, 1, 4], dtype=torch.int32)
         conv_metadata.num_accepted_tokens = torch.tensor([3, 2], dtype=torch.int32)
-        metadata.spec_decode_metadata.actual_seq_lengths = torch.tensor([0, 1, 3], dtype=torch.int32)
+        metadata.spec_decode_metadata.actual_seq_lengths = (
+            torch.tensor([0, 1, 3], dtype=torch.int32) if adaptive_fla else None
+        )
     output = torch.empty(4, 1, 2)
     context = ForwardContext(
         no_compile_layers={layer.prefix: layer},
@@ -456,7 +463,11 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
         torch.testing.assert_close(q, packed[:, :2].reshape(4, 1, 2))
         torch.testing.assert_close(k, packed[:, 2:4].reshape(4, 1, 2))
         torch.testing.assert_close(v, packed[:, 4:].reshape(4, 1, 2))
-        if speculative:
+        if adaptive_fla:
+            assert kwargs["ssm_state_indices"] is metadata.spec_state_indices_tensor
+            assert kwargs["actual_seq_lengths"].tolist() == [0, 1, 3]
+            assert kwargs["num_accepted_tokens"].tolist() == [3, 2]
+        elif speculative:
             torch.testing.assert_close(kwargs["num_accepted_tokens"], torch.tensor([1, 2], dtype=torch.int32))
         return v.clone()
 
@@ -522,19 +533,20 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover):
         AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(4, 1), torch.zeros(4, 1), output)
     torch.testing.assert_close(output, packed[:, 4:].reshape(4, 1, 2))
     assert recovery.call_count == int(speculative and recover)
-    assert native.call_count == int(not speculative or (not recover and not adaptive))
-    assert upstream.call_count == int(speculative and adaptive and not recover)
+    assert native.call_count == int(not speculative or (not recover and not use_upstream))
+    assert upstream.call_count == int(speculative and use_upstream and not recover)
     if speculative:
-        selected_conv = varlen_conv if adaptive else conv
+        selected_conv = varlen_conv if use_upstream else conv
+        selected_conv.assert_called_once()
+        assert (
+            selected_conv.call_args.kwargs["query_start_loc"]
+            is metadata.spec_decode_metadata.spec_causal_conv1d.query_start_loc
+        )
         torch.testing.assert_close(
             selected_conv.call_args.kwargs["num_accepted_tokens"],
             torch.tensor([3, 2] if adaptive else [1, 2], dtype=torch.int32),
         )
-    if adaptive:
-        conv.assert_not_called()
-        varlen_conv.assert_called_once()
-    else:
-        varlen_conv.assert_not_called()
+    (conv if use_upstream else varlen_conv).assert_not_called()
 
 
 @pytest.mark.parametrize("mixed,head_dim", [(False, 16), (True, 16), (False, 2)])

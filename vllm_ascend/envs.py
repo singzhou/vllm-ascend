@@ -92,6 +92,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_FA4_DRAFT_ATTN": lambda: _bool_env("VLLM_ASCEND_FA4_DRAFT_ATTN", False),
     # Use causal FA4 for compatible Qwen GDN target layers. 0 (default) or 1. Non-sensitive.
     "VLLM_ASCEND_FA4_TARGET_ATTN": lambda: _bool_env("VLLM_ASCEND_FA4_TARGET_ATTN", False),
+    # Use FLA convolution and recurrent updates for adaptive GDN verification. Non-sensitive.
+    "VLLM_ASCEND_ENABLE_ADAPTIVE_GDN_FLA": lambda: _bool_env("VLLM_ASCEND_ENABLE_ADAPTIVE_GDN_FLA", False),
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),

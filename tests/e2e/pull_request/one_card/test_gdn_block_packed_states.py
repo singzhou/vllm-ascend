@@ -8,6 +8,7 @@ from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from fla_npu.ops.ascendc import recurrent_gated_delta_rule as native_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 
+from vllm_ascend.attention.gdn import _spec_conv1d_update
 from vllm_ascend.attention.gdn_attn_builder import _build_actual_seq_lengths
 from vllm_ascend.models.qwen4_exp.cache_config import make_slab_view
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
@@ -332,13 +333,16 @@ def test_adaptive_speculation_matches_independent_requests(states):
         torch.testing.assert_close(conv, dense_conv, rtol=1e-3, atol=1e-3)
 
 
-@pytest.mark.parametrize("states", [9], indirect=True)
-@pytest.mark.parametrize("component", ["conv", "recurrent"])
+@pytest.mark.parametrize(
+    ("states", "component"),
+    [(9, "conv"), (9, "recurrent"), (16, "fla_conv"), (16, "fla_recurrent")],
+    indirect=["states"],
+)
 def test_adaptive_single_token_capture_replays_multi_token_queries(states, component):
-    """Replay the actual 16x1 capture shape with a 9-token live request."""
+    """Replay a 16x1 capture with one live multi-token request and 15 empty rows."""
     _, conv, ssm, dense_conv, dense_ssm = states
     device = ssm.device
-    tokens, rows, width = 16, 16, 9
+    tokens, rows, width = 16, 16, conv.shape[1] - 2
     slots = torch.zeros((rows, width), dtype=torch.int32, device=device)
     slots[0] = torch.arange(1, width + 1, dtype=torch.int32, device=device)
     accepted = torch.ones(rows, dtype=torch.int32, device=device)
@@ -352,19 +356,37 @@ def test_adaptive_single_token_capture_replays_multi_token_queries(states, compo
     beta = torch.rand((1, tokens, 12), dtype=torch.bfloat16, device=device)
 
     def run(state, boundaries, table, counts, num_tokens, native_reference=False):
-        if component == "conv":
-            conv_update = causal_conv1d_update if native_reference else causal_conv1d_update_varlen
-            return conv_update(
-                x[:num_tokens].clone() if native_reference else x[:num_tokens],
-                state,
-                weight,
+        if component in ("conv", "fla_conv"):
+            kwargs = dict(
                 conv_state_indices=table[:, 0].contiguous(),
                 num_accepted_tokens=counts,
                 query_start_loc=boundaries,
                 max_query_len=width,
                 null_block_id=0,
                 activation="silu",
+            )
+            if component == "fla_conv" and not native_reference:
+                return _spec_conv1d_update(x[:num_tokens], state, weight, **kwargs)
+            conv_update = causal_conv1d_update if native_reference else causal_conv1d_update_varlen
+            return conv_update(
+                x[:num_tokens].clone() if native_reference else x[:num_tokens],
+                state,
+                weight,
                 out=torch.empty_like(x[:num_tokens]),
+                **kwargs,
+            )
+        if component == "fla_recurrent":
+            return native_recurrent_gated_delta_rule(
+                q[0, :num_tokens],
+                k[0, :num_tokens],
+                v[0, :num_tokens],
+                state,
+                g=g[0, :num_tokens],
+                beta=beta[0, :num_tokens],
+                scale=128**-0.5,
+                actual_seq_lengths=_build_actual_seq_lengths(boundaries, table.shape[0]),
+                ssm_state_indices=table,
+                num_accepted_tokens=counts,
             )
         output, _ = fused_recurrent_gated_delta_rule(
             q[:, :num_tokens],
@@ -379,7 +401,7 @@ def test_adaptive_single_token_capture_replays_multi_token_queries(states, compo
         )
         return output[0]
 
-    state, reference_state = (conv, dense_conv) if component == "conv" else (ssm, dense_ssm)
+    state, reference_state = (conv, dense_conv) if component in ("conv", "fla_conv") else (ssm, dense_ssm)
     run(state, qsl, slots, accepted, tokens)
     torch.npu.synchronize()
     state.copy_(reference_state)
@@ -388,7 +410,7 @@ def test_adaptive_single_token_capture_replays_multi_token_queries(states, compo
         actual = run(state, qsl, slots, accepted, tokens)
     state.copy_(reference_state)
 
-    for length, previous_accepted in ((9, 1), (1, 9), (4, 1), (9, 4)):
+    for length, previous_accepted in ((width, 1), (1, width), (4, 1), (width, 4)):
         qsl[1:].fill_(length)
         accepted[0] = previous_accepted
         before = reference_state.clone()
