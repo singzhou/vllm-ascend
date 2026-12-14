@@ -33,6 +33,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend import envs
 from vllm_ascend.attention.mamba_checkpoint import build_mamba_prefill_checkpoints
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
@@ -178,15 +179,11 @@ class GDNDecodeMetadata:
 @dataclass
 class GDNSpecDecodeMetadata:
     spec_causal_conv1d: GDNSpecCausalConv1dMetadata
-    # Native common GDN consumes these lengths. Adaptive GDN uses query_start_loc
-    # directly; 310P derives lengths in its recurrent wrapper.
+    # FLA consumes [prefix, *row_lengths]. Conv1d retains cumulative boundaries.
     actual_seq_lengths: torch.Tensor | None
-    # Adaptive graphs must retain the state-table row stride independently
-    # of the current query length, including accepted_prev > query_len.
     use_upstream_recurrent: bool = False
-    # Adaptive FULL graphs retain padded token tensors as query lengths vary.
     use_upstream_conv: bool = False
-    # V2 keeps the same full-table layout during capture and short-query replay.
+    # Keep the full checkpoint width even when accepted_prev > current row length.
     use_native_2d_state_indices: bool = False
 
 
@@ -649,32 +646,27 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             actual_seq_lengths_buffer = self.spec_actual_seq_lengths
         spec_num_rows = attn_metadata.spec_query_start_loc.size(0) - 1
 
+        use_upstream_conv = False
         use_upstream_recurrent = False
         if self._USE_COMMON_KERNEL_METADATA and self.speculative_config:
             if getattr(self.speculative_config, "enable_adaptive_verification", False):
-                # Variable query lengths must retain the previous accepted
-                # state offset on every supported adaptive backend.
-                use_upstream_recurrent = True
+                # Choose both operators together before binding graph inputs.
+                use_upstream_conv = not envs.VLLM_ASCEND_ENABLE_ADAPTIVE_GDN_FLA
+                use_upstream_recurrent = use_upstream_conv
             else:
-                # Retain the existing hardware-specific numerical workaround.
+                # Only fixed-length verification has a hardware-specific workaround.
                 fallback_min_query_len = get_current_hardware_profile().gdn_fixed_spec_recurrent_fallback_min_query_len
                 use_upstream_recurrent = (
                     fallback_min_query_len is not None and self.num_spec + 1 >= fallback_min_query_len
                 )
-        # Select the index layout only after the existing recurrent route is
-        # decided. Current FLA supports full 2-D checkpoint rows; use the same
-        # layout for uniform graph capture and short-query replay.
+
         use_native_2d_state_indices = bool(
             self._USE_COMMON_KERNEL_METADATA and self.speculative_config and not use_upstream_recurrent
         )
         attn_metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
             use_upstream_recurrent=use_upstream_recurrent,
+            use_upstream_conv=use_upstream_conv,
             use_native_2d_state_indices=use_native_2d_state_indices,
-            use_upstream_conv=bool(
-                self._USE_COMMON_KERNEL_METADATA
-                and self.speculative_config
-                and getattr(self.speculative_config, "enable_adaptive_verification", False)
-            ),
             spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
                 query_start_loc=attn_metadata.spec_query_start_loc,
                 cache_indices=(attn_metadata.spec_state_indices_tensor if cache_indices is None else cache_indices)[
@@ -845,20 +837,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         metadata.spec_token_indx = self.spec_token_indx[:token_count]
         metadata.non_spec_token_indx = self.non_spec_token_indx[:0]
         if metadata.spec_decode_metadata is None:
-            metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
-                spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
-                    query_start_loc=metadata.spec_query_start_loc,
-                    cache_indices=metadata.spec_state_indices_tensor,
-                    num_accepted_tokens=metadata.num_accepted_tokens,
-                ),
-                actual_seq_lengths=self.spec_actual_seq_lengths[: graph_request_count + 1],
-            )
+            self._attach_spec_decode_metadata(metadata, self.spec_actual_seq_lengths)
         else:
-            # Keep the descriptor's adaptive policy fields and the
-            # actual_seq_lengths=None contract; only the refreshed buffers move.
+            # Bind the lengths refreshed by materialize_cached_gdn_decode to the
+            # same graph-owned buffers as the convolution boundaries.
             spec = metadata.spec_decode_metadata
             metadata.spec_decode_metadata = replace(
                 spec,
+                actual_seq_lengths=(
+                    self.spec_actual_seq_lengths[: graph_request_count + 1]
+                    if spec.actual_seq_lengths is not None
+                    else None
+                ),
                 spec_causal_conv1d=replace(
                     spec.spec_causal_conv1d,
                     query_start_loc=metadata.spec_query_start_loc,

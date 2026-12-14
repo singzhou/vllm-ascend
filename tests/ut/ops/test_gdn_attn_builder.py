@@ -190,7 +190,7 @@ def test_rebind_gdn_group_matches_full_build(
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
 @pytest.mark.parametrize("adaptive", [False, True])
-def test_batched_update_preserves_spec_descriptor_policy(builder_cls, mamba_cache_mode, adaptive):
+def test_batched_update_preserves_spec_descriptor_policy(builder_cls, mamba_cache_mode, adaptive, adaptive_fla):
     device = torch.device("cpu")
     builder_kwargs = dict(
         device=device,
@@ -217,13 +217,30 @@ def test_batched_update_preserves_spec_descriptor_policy(builder_cls, mamba_cach
     reuser.graph_state_updater.apply(updates)
 
     _assert_reused_gdn_metadata_matches(actual, expected)
-    assert actual.spec_decode_metadata.use_upstream_conv == expected.spec_decode_metadata.use_upstream_conv
+    assert actual.spec_decode_metadata.use_upstream_conv is (adaptive and not adaptive_fla)
+    assert actual.spec_decode_metadata.use_native_2d_state_indices is (not adaptive or adaptive_fla)
     assert actual.spec_decode_metadata.use_upstream_recurrent == expected.spec_decode_metadata.use_upstream_recurrent
     if expected.spec_decode_metadata.actual_seq_lengths is None:
         assert actual.spec_decode_metadata.actual_seq_lengths is None
 
 
-def test_materialize_cached_spec_decode_preserves_descriptor_policy(monkeypatch):
+@pytest.fixture(params=[False, True], ids=["upstream", "fla"])
+def adaptive_fla(request, monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_ADAPTIVE_GDN_FLA", str(int(request.param)))
+    return request.param
+
+
+def _assert_adaptive_route(spec, adaptive_fla, lengths):
+    assert spec.use_upstream_conv is not adaptive_fla
+    assert spec.use_upstream_recurrent is not adaptive_fla
+    assert spec.use_native_2d_state_indices is adaptive_fla
+    if adaptive_fla:
+        assert spec.actual_seq_lengths.tolist() == lengths
+    else:
+        assert spec.actual_seq_lengths is None
+
+
+def test_materialize_cached_spec_decode_preserves_descriptor_policy(monkeypatch, adaptive_fla):
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -237,16 +254,15 @@ def test_materialize_cached_spec_decode_preserves_descriptor_policy(monkeypatch)
     accepted = torch.ones(2, dtype=torch.int32)
     drafts = torch.full((2,), 3, dtype=torch.int32)
     template = builder.build(0, common, accepted, drafts)
-    assert template.spec_decode_metadata.use_upstream_conv
-    assert template.spec_decode_metadata.use_upstream_recurrent
-    assert template.spec_decode_metadata.actual_seq_lengths is None
+    _assert_adaptive_route(template.spec_decode_metadata, adaptive_fla, [0, 4, 4])
 
     monkeypatch.setattr(cached_decode_module, "materialize_cached_gdn_decode", lambda *args, **kwargs: None)
     builder._materialize_cached_spec_decode(template, graph_request_count=2)
 
     spec = template.spec_decode_metadata
-    assert spec.use_upstream_conv and spec.use_upstream_recurrent
-    assert spec.actual_seq_lengths is None
+    _assert_adaptive_route(spec, adaptive_fla, [0, 4, 4])
+    if adaptive_fla:
+        assert spec.actual_seq_lengths.data_ptr() == builder.spec_actual_seq_lengths.data_ptr()
     assert spec.spec_causal_conv1d.query_start_loc.data_ptr() == builder.spec_query_start_loc.data_ptr()
     assert spec.spec_causal_conv1d.cache_indices.data_ptr() == builder.spec_state_indices_tensor.data_ptr()
 
@@ -844,8 +860,10 @@ def _make_builder(
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
 @pytest.mark.parametrize("adaptive", [False, True])
-def test_decode_layout_reuse_refreshes_offsets_lengths_and_physical_states(builder_cls, mamba_cache_mode, adaptive):
-    draft_count = 3
+def test_decode_layout_reuse_refreshes_offsets_lengths_and_physical_states(
+    builder_cls, mamba_cache_mode, adaptive, adaptive_fla
+):
+    draft_count = 1 if adaptive else 3
     kwargs = dict(
         device=torch.device("cpu"),
         num_heads=32,
@@ -867,6 +885,9 @@ def test_decode_layout_reuse_refreshes_offsets_lengths_and_physical_states(build
         common.is_prefilling.zero_()
         # Request ordering and cache contents change even with a fixed layout.
         common.block_table_tensor = torch.arange(32, dtype=torch.int32).view(2, 16).flip(0) + step * 100
+        if adaptive:
+            # Same host layout, different per-row admission on each replay.
+            common.query_start_loc = torch.tensor([0, 3 - step, 4], dtype=torch.int32)
         accepted = torch.tensor([1 + step, 3 - step], dtype=torch.int32)
         if step:
             builder.spec_sequence_masks.fill_(False)
@@ -878,6 +899,11 @@ def test_decode_layout_reuse_refreshes_offsets_lengths_and_physical_states(build
         actual = builder.build(0, common, accepted, drafts)
         expected = reference.build(0, common, accepted, drafts)
         _assert_reused_gdn_metadata_matches(actual, expected)
+        if adaptive:
+            spec = actual.spec_decode_metadata
+            _assert_adaptive_route(spec, adaptive_fla, [0, 3 - step, 1 + step])
+            if adaptive_fla:
+                assert spec.actual_seq_lengths.data_ptr() == builder.spec_actual_seq_lengths.data_ptr()
         if step == 0:
             query_ptr = actual.spec_query_start_loc.data_ptr()
             template = builder._decode_layout_metadata
@@ -1531,7 +1557,9 @@ def test_non_spec_prefill_metadata_uses_prefill_tail_for_chunk_metadata(
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
 @pytest.mark.parametrize("cache_mode,expected_slots", [("none", [12, 20]), ("align", [15, 23])])
 @pytest.mark.parametrize("draft_count", [0, 3])
-def test_spec_rows_preserve_previous_accepted_state(builder_cls, graph_mode, cache_mode, expected_slots, draft_count):
+def test_spec_rows_preserve_previous_accepted_state(
+    builder_cls, graph_mode, cache_mode, expected_slots, draft_count, adaptive_fla
+):
     query_len = draft_count + 1
     common = create_common_attn_metadata(BatchSpec([64, 64], [query_len, query_len]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.tensor([list(range(10, 18)), list(range(20, 28))], dtype=torch.int32)
@@ -1553,21 +1581,14 @@ def test_spec_rows_preserve_previous_accepted_state(builder_cls, graph_mode, cac
     assert captured.num_decodes == 0
 
     accepted = torch.tensor([3, 1], dtype=torch.int32)
-    with patch.object(
-        ascend_gdn_attn_builder,
-        "_build_actual_seq_lengths",
-        side_effect=AssertionError("adaptive recurrent consumes device query boundaries directly"),
-    ):
-        metadata = builder.build(0, common, accepted, torch.full((2,), draft_count, dtype=torch.int32))
+    metadata = builder.build(0, common, accepted, torch.full((2,), draft_count, dtype=torch.int32))
     assert metadata.num_spec_decodes == 2
     assert metadata.num_decodes == 0
     assert metadata.non_spec_state_indices_tensor is None
     assert metadata.num_accepted_tokens.tolist() == [3, 1]
     slots = metadata.spec_state_indices_tensor
     assert slots[torch.arange(2), accepted - 1].tolist() == expected_slots
-    assert metadata.spec_decode_metadata.actual_seq_lengths is None
-    assert metadata.spec_decode_metadata.use_upstream_recurrent
-    assert metadata.spec_decode_metadata.use_upstream_conv
+    _assert_adaptive_route(metadata.spec_decode_metadata, adaptive_fla, [0, query_len, query_len])
     assert metadata.spec_decode_metadata.spec_causal_conv1d.query_start_loc.tolist() == [0, query_len, 2 * query_len]
     if graph_mode == CUDAGraphMode.NONE:
         # Pure speculative rows reuse views rather than materializing a gather.
@@ -1677,7 +1698,7 @@ def test_native_spec_graph_capture_and_cached_replay_keep_index_abi():
     ],
 )
 def test_adaptive_gdn_padding_preserves_device_query_boundaries(
-    builder_cls, draft_count, host_lens, device_queries, expected_queries, expected_lens
+    builder_cls, draft_count, host_lens, device_queries, expected_queries, expected_lens, adaptive_fla
 ):
     common = create_common_attn_metadata(BatchSpec([64, 64, 0], host_lens), 16, torch.device("cpu"))
     common.query_start_loc = torch.tensor(device_queries, dtype=torch.int32)
@@ -1700,8 +1721,9 @@ def test_adaptive_gdn_padding_preserves_device_query_boundaries(
     )
     # The host's [5, 5] split must not replace the admitted [1, 9] split.
     assert metadata.spec_query_start_loc.tolist() == expected_queries
-    assert metadata.spec_decode_metadata.actual_seq_lengths is None
-    assert ascend_gdn_attn_builder._build_actual_seq_lengths(metadata.spec_query_start_loc, 3).tolist() == expected_lens
+    _assert_adaptive_route(metadata.spec_decode_metadata, adaptive_fla, expected_lens)
+    if adaptive_fla:
+        assert metadata.spec_decode_metadata.actual_seq_lengths.data_ptr() == builder.spec_actual_seq_lengths.data_ptr()
     assert metadata.num_accepted_tokens.tolist() == [2, 3, 1]
     assert metadata.num_spec_decode_tokens == expected_queries[-1]
     assert torch.equal(common.query_start_loc, original_queries)
@@ -2759,6 +2781,7 @@ def test_host_conv_indices_are_shared_and_refreshed(monkeypatch):
 def test_long_fixed_drafts_use_strided_recurrent_route(
     monkeypatch, builder_cls, device_type, num_speculative_tokens, fallback_min_query_len
 ):
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_ADAPTIVE_GDN_FLA", "1")
     profile = replace(
         get_hardware_profile(device_type),
         gdn_fixed_spec_recurrent_fallback_min_query_len=fallback_min_query_len,
@@ -2783,15 +2806,17 @@ def test_long_fixed_drafts_use_strided_recurrent_route(
     assert metadata.num_spec_decodes == 2
     torch.testing.assert_close(metadata.spec_state_indices_tensor, state_slots[:, :query_len])
     assert metadata.spec_decode_metadata.use_upstream_recurrent is expected_fallback
-    assert metadata.spec_decode_metadata.use_native_2d_state_indices is not expected_fallback
     assert not metadata.spec_decode_metadata.use_upstream_conv
+    assert metadata.spec_decode_metadata.use_native_2d_state_indices is not expected_fallback
     assert (metadata.spec_decode_metadata.actual_seq_lengths is None) is expected_fallback
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("query_len", [1, 9])
-def test_adaptive_recurrent_route_is_hardware_independent(monkeypatch, builder_cls, device_type, query_len):
+def test_adaptive_recurrent_route_is_hardware_independent(
+    monkeypatch, builder_cls, device_type, query_len, adaptive_fla
+):
     monkeypatch.setattr(
         ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(device_type)
     )
@@ -2812,9 +2837,7 @@ def test_adaptive_recurrent_route_is_hardware_independent(monkeypatch, builder_c
         torch.full((2,), query_len - 1, dtype=torch.int32),
     )
     spec = metadata.spec_decode_metadata
-    assert spec.use_upstream_recurrent and spec.use_upstream_conv
-    assert not spec.use_native_2d_state_indices
-    assert spec.actual_seq_lengths is None
+    _assert_adaptive_route(spec, adaptive_fla, [0, query_len, query_len])
     assert spec.spec_causal_conv1d.num_accepted_tokens.tolist() == [9, 9]
     torch.testing.assert_close(metadata.spec_state_indices_tensor, common.block_table_tensor[:, :9])
 
@@ -2842,8 +2865,7 @@ def test_310p_never_selects_common_strided_recurrent_workaround(monkeypatch, ada
     assert not spec.use_native_2d_state_indices
 
 
-def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
-    """The target branch's fused builder must select the migrated kernels too."""
+def test_adaptive_fused_descriptors_keep_prepared_conv_indices(adaptive_fla):
     builder = SimpleNamespace(
         _USE_COMMON_KERNEL_METADATA=True,
         speculative_config=SimpleNamespace(enable_adaptive_verification=True),
@@ -2868,8 +2890,9 @@ def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
     )
 
     spec = metadata.spec_decode_metadata
-    assert spec.use_upstream_conv and spec.use_upstream_recurrent
-    assert spec.actual_seq_lengths is None
+    _assert_adaptive_route(spec, adaptive_fla, [0, 9, 0])
+    if adaptive_fla:
+        assert spec.actual_seq_lengths.data_ptr() == native_lengths.data_ptr()
     assert spec.spec_causal_conv1d.cache_indices.data_ptr() == prepared_conv_indices.data_ptr()
     assert spec.spec_causal_conv1d.query_start_loc is metadata.spec_query_start_loc
     assert spec.spec_causal_conv1d.num_accepted_tokens.tolist() == [9, 1]

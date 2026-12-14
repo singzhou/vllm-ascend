@@ -29,6 +29,7 @@ from fla_npu.ops.ascendc import (
 from torch import nn
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
@@ -249,6 +250,30 @@ def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor
     if cache_indices.dim() == 2:
         return cache_indices[:, 0].contiguous()
     raise ValueError(f"GDN causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")
+
+
+def _spec_conv1d_update(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    query_start_loc: torch.Tensor,
+    **kwargs,
+) -> torch.Tensor:
+    # FLA selects single-token decode for a 2-D input with T == batch.
+    # In a token-keyed graph, [1, 1] and [2, 0] replay the same shape.
+    # Keep the device boundaries authoritative by making the physical input
+    # one row longer in that ambiguous case. No request owns the extra row.
+    tokens = x.size(0)
+    if tokens > 1 and tokens == query_start_loc.numel() - 1:
+        # The extra row lies beyond the last boundary. Copy only the live
+        # prefix so graph replay can use a DMA instead of a padding kernel.
+        padded = x.new_empty((tokens + 1, x.size(1)))
+        padded[:tokens].copy_(x)
+        x = padded
+    return causal_conv1d_update(
+        x, conv_state, weight, query_start_loc=query_start_loc, out=torch.empty_like(x), **kwargs
+    )[:tokens]
 
 
 @lru_cache(maxsize=1)
@@ -727,15 +752,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 1.1: Process the multi-query part
         if has_spec_decode:
-            spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
-            spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
-            output_spec = torch.empty_like(mixed_qkv_spec)
-            conv_update = (
-                causal_conv1d_update_varlen
-                if attn_metadata.spec_decode_metadata.use_upstream_conv
-                else causal_conv1d_update
+            spec = attn_metadata.spec_decode_metadata
+            spec_causal_conv1d_meta = spec.spec_causal_conv1d
+            conv_update = causal_conv1d_update_varlen if spec.use_upstream_conv else _spec_conv1d_update
+            logger.info_once(
+                "Speculative GDN convolution: %s, 2-D checkpoints: %s, recurrent fusion: %s.",
+                "Triton" if spec.use_upstream_conv else "FLA",
+                spec.use_native_2d_state_indices,
+                fuse_recurrent,
             )
-            output_spec = conv_update(
+            mixed_qkv_spec = conv_update(
                 mixed_qkv_spec,
                 self_kv_cache[0],
                 conv_weights_T,
@@ -743,12 +769,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 activation="silu" if self.activation else None,
                 conv_state_indices=_normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices),
                 num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
-                query_start_loc=spec_query_start_loc_device,
+                query_start_loc=spec_causal_conv1d_meta.query_start_loc,
                 max_query_len=self.num_spec + 1,
                 null_block_id=0,
-                out=output_spec,
             )
-            mixed_qkv_spec = output_spec
 
         # A head-sharded layer already sees every request in causal order.
         exchange_conv_state = get_pcp_group().world_size > 1 and not head_sharded_pcp
@@ -979,9 +1003,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     query_spec = l2norm_fwd(query_spec)
                     key_spec = l2norm_fwd(key_spec)
                 if use_upstream_recurrent:
-                    # The native packed-index API bounds accepted_prev by the
-                    # current query length. Reuse vLLM's strided state-table API
-                    # for adaptive graphs, whose next query may be only one token.
                     core_attn_out_spec, _ = fused_recurrent_gated_delta_rule(
                         q=query_spec,
                         k=key_spec,
