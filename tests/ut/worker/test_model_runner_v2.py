@@ -86,6 +86,8 @@ def _make_runner(*args, **kwargs):
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
     runner.use_fia = False
+    runner.use_fa4_target = False
+    runner._skip_fa4_cpu_length_sync = False
     runner.sync_spec_pp_cpu_counts = False
     runner.speculative_config = None
     runner.speculator = None
@@ -2232,6 +2234,18 @@ def test_decode_without_prompt_tail_skips_prefill_preparation():
     prepare = Mock()
     _run_prepare_inputs(runner, scheduler_output, batch_state, batch_desc, prefill_inputs=prepare)
     prepare.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("use_fia", "use_fa4_target", "needs_padding"), [(False, False, True), (False, True, False), (True, True, True)]
+)
+def test_full_graph_fia_padding_with_fa4_target(use_fia, use_fa4_target, needs_padding):
+    runner, output, batch, desc = _prepare_inputs_runner(full_cg=True)
+    runner.use_fia = use_fia
+    runner.use_fa4_target = use_fa4_target
+    with patch.object(runner, "_pad_query_start_loc_for_fia", wraps=runner._pad_query_start_loc_for_fia) as pad:
+        _run_prepare_inputs(runner, output, batch, desc)
+    assert pad.call_count == int(needs_padding)
 
 
 def test_prepare_inputs_covers_draft_full_dcp_pp_and_rswa():
