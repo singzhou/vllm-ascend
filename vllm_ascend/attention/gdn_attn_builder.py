@@ -185,6 +185,8 @@ class GDNSpecDecodeMetadata:
     use_upstream_conv: bool = False
     # Keep the full checkpoint width even when accepted_prev > current row length.
     use_native_2d_state_indices: bool = False
+    # Only set when all verification rows precede the prefill rows.
+    spec_prefix_tokens: int | None = None
 
 
 def _build_actual_seq_lengths(
@@ -1332,6 +1334,19 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
         )
         self._attach_spec_decode_metadata(attn_metadata)
+        spec = attn_metadata.spec_decode_metadata
+        if (
+            spec is not None
+            and spec.use_upstream_conv
+            and num_prefills
+            and spec_sequence_masks_cpu is not None
+            and spec_sequence_masks_cpu[:num_spec_decodes].all()
+            and 0 < num_spec_decode_tokens < m.num_actual_tokens
+            and attn_metadata.spec_token_indx.numel() == num_spec_decode_tokens
+        ):
+            # AV can move drafts within this prefix. Only its total length
+            # (actual tokens minus prefill tokens) is fixed on the host.
+            spec.spec_prefix_tokens = num_spec_decode_tokens
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
         # NPU gathers must use device indices, avoiding host-mask transfers on
         # every cache group. These request-level results remain shared on update.

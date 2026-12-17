@@ -28,7 +28,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
-@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec"])
+@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "prefix"])
 @pytest.mark.parametrize("backend", ["a5", "a2", "a3", "missing_fla", "other_device", "fp16"])
 def test_chunk32_raw_beta_routing(batch_kind, backend):
     """A5 FLA uses raw beta; other paths keep processed beta, including mixed/spec tokens."""
@@ -36,14 +36,14 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     layer.dt_bias.fill_(1.75)
     layer.A_log.fill_(0.5)
     metadata = _make_mixed_metadata()
-    total = 5 if batch_kind == "spec" else 3
+    total = 5 if batch_kind in ("spec", "prefix") else 3
     prefill_tokens = torch.tensor([1, 2] if batch_kind == "mixed" else list(range(total)))
     decode_tokens = torch.tensor([0]) if batch_kind == "mixed" else None
     if batch_kind != "mixed":
         metadata.num_decodes = metadata.num_decode_tokens = 0
-        if batch_kind == "spec":
-            decode_tokens = torch.tensor([0, 2])
-            prefill_tokens = torch.tensor([1, 3, 4])
+        if batch_kind in ("spec", "prefix"):
+            decode_tokens = torch.tensor([0, 1] if batch_kind == "prefix" else [0, 2])
+            prefill_tokens = torch.tensor([2, 3, 4] if batch_kind == "prefix" else [1, 3, 4])
             metadata.spec_sequence_masks = torch.tensor([True, False])
             metadata.spec_token_indx = decode_tokens
             metadata.non_spec_token_indx = prefill_tokens
@@ -57,6 +57,9 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
                     num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
                 ),
                 actual_seq_lengths=torch.tensor([0, 2], dtype=torch.int32),
+                use_upstream_conv=batch_kind == "prefix",
+                use_upstream_recurrent=batch_kind == "prefix",
+                spec_prefix_tokens=2 if batch_kind == "prefix" else None,
             )
         metadata.prefill_query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
         conv_meta = metadata.non_spec_prefill_metadata.causal_conv1d
@@ -117,6 +120,8 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             "DeviceOperator.fla_gdn_prefill": {"side_effect": prefill},
             "chunk_gated_delta_rule": {"side_effect": prefill},
             "recurrent_gated_delta_rule": {"side_effect": lambda q, k, v, state, **kw: v.clone()},
+            "fused_recurrent_gated_delta_rule": {"side_effect": lambda **kw: (kw["v"].clone(), None)},
+            "causal_conv1d_update_varlen": {"side_effect": lambda x, *args, **kw: x.clone()},
             "causal_conv1d_fn": {"side_effect": lambda x, *args, **kw: x.clone()},
             "causal_conv1d_update": {"side_effect": lambda x, *args, **kw: x.clone()},
             "l2norm_fwd": {"side_effect": lambda x: x},
@@ -129,6 +134,13 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         }
         for name, kwargs in replacements.items():
             mocks[name] = stack.enter_context(patch(f"vllm_ascend.attention.gdn.{name}", **kwargs))
+        if batch_kind == "prefix":
+            stack.enter_context(
+                patch.object(torch.Tensor, "index_copy_", side_effect=AssertionError("unexpected scatter"))
+            )
+            stack.enter_context(
+                patch.object(torch.Tensor, "index_select", side_effect=AssertionError("unexpected gather"))
+            )
         AscendGatedDeltaNetAttention._forward_core(layer, packed, b, a, output)
 
     use_fla = backend in ("a5", "a2", "a3")
@@ -140,7 +152,12 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     beta = b[:total] if backend == "a5" else expected_beta
     torch.testing.assert_close(call["beta"], beta[prefill_tokens].unsqueeze(0))
     torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
-    if decode_tokens is None:
+    if batch_kind == "prefix":
+        mocks["fused_recurrent_gated_delta_rule"].assert_called_once()
+        decode = mocks["fused_recurrent_gated_delta_rule"].call_args.kwargs
+        torch.testing.assert_close(decode["beta"], expected_beta[decode_tokens].unsqueeze(0))
+        torch.testing.assert_close(decode["g"], expected_g[decode_tokens].unsqueeze(0))
+    elif decode_tokens is None:
         mocks["recurrent_gated_delta_rule"].assert_not_called()
     else:
         mocks["recurrent_gated_delta_rule"].assert_called_once()
