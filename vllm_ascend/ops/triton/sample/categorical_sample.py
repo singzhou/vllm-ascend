@@ -9,6 +9,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import spec_step_seed
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.utils import is_internal_npu_format
 
 # Hierarchical sampling: prepare 8K coarse-block masses once, then sample
 # from one 1K fine block. The two granularities are tuned independently.
@@ -25,6 +26,18 @@ def _get_vectorcore_num() -> int:
         return int(get_vectorcore_num())
 
 
+@triton.jit
+def _load_logits(logits_ptr, bias_ptr, bias_stride, token_idx, offsets, mask):
+    logits = tl.load(logits_ptr + offsets, mask=mask, other=float("-inf")).to(tl.float32)
+    if bias_ptr is not None:
+        bias = tl.load(bias_ptr + token_idx * bias_stride + offsets, mask=mask, other=0.0).to(tl.float32)
+        logits = logits + bias
+        # Match the materialized add before cache writes and temperature scaling.
+        if logits_ptr.dtype.element_ty != tl.float32:
+            logits = logits.to(logits_ptr.dtype.element_ty, fp_downcast_rounding="rtne").to(tl.float32)
+    return logits
+
+
 # Stage 1: scan logits and build hierarchical probability-mass metadata.
 # Stage 2: select coarse/fine blocks from metadata and sample one token.
 @triton.jit(
@@ -37,6 +50,7 @@ def _get_vectorcore_num() -> int:
         "logits_cache_stride_0",
         "logits_cache_stride_1",
         "logits_stride",
+        "bias_stride",
         "num_tokens",
         "vocab_size",
         "num_blocks",
@@ -58,6 +72,8 @@ def _categorical_prepare_mass_kernel(
     logits_cache_col_ptr,
     logits_ptr,
     logits_stride,
+    bias_ptr,
+    bias_stride,
     expanded_idx_mapping_ptr,
     temp_ptr,
     num_tokens,
@@ -90,9 +106,7 @@ def _categorical_prepare_mass_kernel(
 
         offsets = block_idx * COARSE_BLOCK_SIZE + lanes
         mask = offsets < vocab_size
-        logits = tl.load(logits_ptr + token_idx * logits_stride + offsets, mask=mask, other=float("-inf")).to(
-            tl.float32
-        )
+        logits = _load_logits(logits_ptr + token_idx * logits_stride, bias_ptr, bias_stride, token_idx, offsets, mask)
 
         if logits_cache_ptr is not None:
             if logits_cache_col_ptr is not None:
@@ -140,6 +154,7 @@ def _categorical_prepare_mass_kernel(
         "fine_mass_stride_0",
         "fine_mass_stride_1",
         "logits_stride",
+        "bias_stride",
         "num_tokens",
         "vocab_size",
         "num_blocks",
@@ -158,6 +173,8 @@ def _categorical_sample_kernel(
     fine_mass_stride_1,
     logits_ptr,
     logits_stride,
+    bias_ptr,
+    bias_stride,
     expanded_idx_mapping_ptr,
     seeds_ptr,
     draft_step_ptr,
@@ -272,9 +289,9 @@ def _categorical_sample_kernel(
         token_ids = fine_base + fine_offsets
         token_mask = token_ids < vocab_size
         active_token_mask = token_mask & is_random & has_total_mass
-        logits = tl.load(
-            logits_ptr + token_idx * logits_stride + token_ids, mask=active_token_mask, other=float("-inf")
-        ).to(tl.float32)
+        logits = _load_logits(
+            logits_ptr + token_idx * logits_stride, bias_ptr, bias_stride, token_idx, token_ids, active_token_mask
+        )
         if APPLY_TEMPERATURE:
             safe_temp = tl.where(is_random, temp, 1.0)
             logits = logits / safe_temp
@@ -318,6 +335,7 @@ def _categorical_sample(
     use_fp64: bool = False,
     *,
     is_drafting: bool = False,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample token ids from logits with categorical sampling.
 
@@ -351,6 +369,7 @@ def _categorical_sample(
     fine_mass = torch.empty(num_tokens, num_blocks, _NUM_FINE_BLOCKS, dtype=torch.float32, device=logits.device)
     sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
     per_token_col = logits_cache_col is not None and logits_cache_col.dim() > 0
+    bias_stride = bias.stride(0) if bias is not None else 0
 
     total_tasks = num_tokens * num_blocks
     num_workers = min(_get_vectorcore_num(), total_tasks)
@@ -371,6 +390,8 @@ def _categorical_sample(
         logits_cache_col,
         logits,
         logits.stride(0),
+        bias,
+        bias_stride,
         expanded_idx_mapping,
         temperature,
         num_tokens,
@@ -397,6 +418,8 @@ def _categorical_sample(
         fine_mass.stride(1),
         logits,
         logits.stride(0),
+        bias,
+        bias_stride,
         expanded_idx_mapping,
         seed,
         logits_cache_col if logits_cache is not None else None,
@@ -417,6 +440,31 @@ def _categorical_sample(
 
 
 categorical_sample: Callable[..., torch.Tensor]
+
+
+def _can_inline_bias(logits: torch.Tensor, bias: torch.Tensor, logits_cache: torch.Tensor | None) -> bool:
+    floating_dtypes = (torch.float32, torch.float16, torch.bfloat16)
+    if not (
+        logits.device.type == "npu"
+        and logits.device == bias.device
+        and logits.ndim == 2
+        and logits.shape == bias.shape
+        and logits.layout == bias.layout == torch.strided
+        and logits.dtype in floating_dtypes
+        and bias.dtype in floating_dtypes
+        and logits.stride(-1) == bias.stride(-1) == 1
+        and not (logits.is_neg() or bias.is_neg())
+        and not (is_internal_npu_format(logits) or is_internal_npu_format(bias))
+    ):
+        return False
+    # Each kernel reads the original inputs. A cache write must not change
+    # either input before the sample kernel reloads the selected fine block.
+    return logits_cache is None or (
+        logits_cache.device == logits.device
+        and logits_cache.layout == torch.strided
+        and logits_cache.untyped_storage().data_ptr()
+        not in (logits.untyped_storage().data_ptr(), bias.untyped_storage().data_ptr())
+    )
 
 
 def _categorical_sample_main(
@@ -441,11 +489,11 @@ def _categorical_sample_main(
         raise NotImplementedError("Batch-sharded draft logits are not supported on NPU.")
     if logits_cache_source is not None:
         raise NotImplementedError("A separate draft-logits cache source is not supported on NPU.")
-    if bias is not None:
-        # DSpark main (#64476) may defer its Markov bias to the sampler. Match
-        # the upstream logits-dtype rounding before temperature, sampling and
-        # draft-cache writes; keep the caller's logits unchanged.
+    # DSpark may defer its Markov bias to the sampler. Retain the ordinary
+    # PyTorch add for broadcasting and other layouts outside the fused path.
+    if bias is not None and not _can_inline_bias(logits, bias, logits_cache):
         logits = (logits.float() + bias.float()).to(logits.dtype)
+        bias = None
     return _categorical_sample(
         logits,
         expanded_idx_mapping,
@@ -457,6 +505,7 @@ def _categorical_sample_main(
         logits_cache_col,
         use_fp64,
         is_drafting=is_drafting,
+        bias=bias,
     )
 
 
