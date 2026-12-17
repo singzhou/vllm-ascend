@@ -2089,6 +2089,7 @@ def _run_prepare_inputs(
     *,
     prefill_inputs=None,
     combine_tokens=None,
+    copy_inputs=_fake_async_copy,
 ):
     batch = SimpleNamespace(positions=torch.zeros(4, dtype=torch.int32))
 
@@ -2096,7 +2097,7 @@ def _run_prepare_inputs(
         return input_batch
 
     with (
-        patch("vllm_ascend.worker.v2.model_runner.async_copy_to_gpu", side_effect=_fake_async_copy),
+        patch("vllm_ascend.worker.v2.model_runner.async_copy_to_gpu", side_effect=copy_inputs),
         patch("vllm_ascend.worker.v2.model_runner.build_attn_state", return_value="attn"),
         patch("vllm_ascend.worker.v2.model_runner.prepare_prefill_inputs", side_effect=prefill_inputs),
         patch("vllm_ascend.worker.v2.model_runner.prepare_pos_seq_lens"),
@@ -2124,6 +2125,30 @@ def _run_prepare_inputs(
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
         return prepared, batch
+
+
+@pytest.mark.parametrize("use_fia", [False, True])
+def test_adaptive_offsets_skip_provisional_uploads(use_fia):
+    runner, scheduler_output, state, desc = _prepare_inputs_runner(draft=True)
+    runner.use_fia = use_fia
+    # Admit one of two drafts. The device gives it to the second request,
+    # whereas the provisional host layout gives it to the first.
+    scheduler_output.scheduled_spec_decode_tokens = {"r0": [9], "r1": [8]}
+    state.num_tokens = 3
+    offsets = torch.tensor([0, 1, 3], dtype=torch.int32)
+    runner.adaptive_verification = SimpleNamespace(
+        compact_batch=lambda *_: (np.array([2, 1], dtype=np.int32), np.array([0, 2, 4], dtype=np.int32)),
+        reallocate_drafts=lambda *_: (offsets, offsets, 1, None),
+    )
+    copies = Mock(side_effect=_fake_async_copy)
+    combine = Mock(return_value=torch.tensor([0, 1, 2], dtype=torch.int32))
+    with patch.object(runner, "_log_adaptive_verification_costs"):
+        _run_prepare_inputs(runner, scheduler_output, state, desc, copy_inputs=copies, combine_tokens=combine)
+    # Only idx_mapping is required. FIA additionally publishes its final padded boundaries.
+    assert copies.call_count == 1 + int(use_fia)
+    torch.testing.assert_close(combine.call_args.args[3][:3], offsets)
+    assert combine.call_args.args[7] is offsets
+    assert combine.call_args.args[8] == 3
 
 
 def test_prepare_inputs_common_path():
