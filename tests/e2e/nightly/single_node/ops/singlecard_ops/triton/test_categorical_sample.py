@@ -9,7 +9,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
+from vllm_ascend.ops.triton.sample.categorical_sample import _can_inline_bias, categorical_sample
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 DEVICE = "npu"
@@ -544,6 +544,45 @@ def test_categorical_sample_shared_request_mapping():
 
     assert sampled[0].item() == sampled[1].item()
     assert sampled[2].item() == sampled[3].item()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_categorical_sample_markov_bias_matches_materialized_logits(dtype, broadcast):
+    torch.manual_seed(21)
+    num_tokens, vocab_size = 6, 8321
+    logits = torch.randn(num_tokens, vocab_size + 16, dtype=dtype, device=DEVICE)[:, :vocab_size]
+    bias = torch.randn(num_tokens, vocab_size + 32, dtype=torch.float32, device=DEVICE)[:, 1 : vocab_size + 1]
+    # The greedy row has a tie after FP16/BF16 rounding. A float32 cache
+    # also detects if any row skipped the original logits-dtype rounding.
+    logits[0] = float("-inf")
+    logits[0, :2] = 2.0
+    bias[0, 0] = 0.0
+    bias[0, 1] = 1e-4
+    if broadcast:
+        bias = bias[:1]
+    original_logits = logits.clone()
+    reference_logits = (logits.float() + bias.float()).to(dtype)
+    mapping = torch.tensor([2, 0, -1, 5, 1, 4], dtype=torch.int32, device=DEVICE)
+    temperature = torch.tensor([0.7, 1.5, 0.0, 1.0, 1.0, 0.85], dtype=torch.float32, device=DEVICE)
+    cols = torch.tensor([1, 2, 0, 1, 0, 2], dtype=torch.int32, device=DEVICE)
+    seed, pos = _seed_and_pos(num_tokens, num_tokens)
+    expected_cache = torch.full((num_tokens, 3, vocab_size + 3), -999.0, dtype=torch.float32, device=DEVICE)
+    actual_cache = torch.full_like(expected_cache, -999.0)
+    assert _can_inline_bias(logits, bias, actual_cache) == (not broadcast)
+    args = (mapping, temperature, seed, pos)
+    kwargs = {"apply_temperature": True, "is_drafting": True, "logits_cache_col": cols}
+
+    expected = categorical_sample(reference_logits, *args, logits_cache=expected_cache, **kwargs)
+    actual = categorical_sample(logits, *args, logits_cache=actual_cache, bias=bias, **kwargs)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_cache, expected_cache, rtol=0, atol=0)
+    torch.testing.assert_close(logits, original_logits, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
