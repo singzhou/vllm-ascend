@@ -709,7 +709,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Select the recurrent backend before splitting QKV so only the native
         # fused API receives strided views; fallback inputs remain contiguous.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
-        use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
+        spec = attn_metadata.spec_decode_metadata if has_spec_decode else None
+        prefix = spec.spec_prefix_tokens if spec is not None and not use_recoverssm else None
+        use_upstream_recurrent = spec is not None and spec.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
         fuse_recurrent = (
             # The upstream fallback consumes preprocessed gate/beta and Q/K.
@@ -730,6 +732,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv
                 mixed_qkv_non_spec = None
+            elif prefix is not None:
+                # Keep the packed layout required by both convolution kernels.
+                mixed_qkv_spec = mixed_qkv[:prefix].contiguous()
+                mixed_qkv_non_spec = mixed_qkv[prefix:].contiguous()
             else:
                 mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
                 mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
@@ -752,7 +758,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 1.1: Process the multi-query part
         if has_spec_decode:
-            spec = attn_metadata.spec_decode_metadata
+            assert spec is not None
             spec_causal_conv1d_meta = spec.spec_causal_conv1d
             conv_update = causal_conv1d_update_varlen if spec.use_upstream_conv else _spec_conv1d_update
             logger.info_once(
@@ -964,7 +970,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 g, beta = a.unsqueeze(0), b.unsqueeze(0)
             else:
                 g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
-            if is_mixed_batch:
+            if prefix is not None:
+                g_spec, g_non_spec = g[:, :prefix].contiguous(), g[:, prefix:].contiguous()
+                beta_spec, beta_non_spec = beta[:, :prefix].contiguous(), beta[:, prefix:].contiguous()
+            elif is_mixed_batch:
                 g_spec = g.index_select(1, spec_token_indx)
                 beta_spec = beta.index_select(1, spec_token_indx)
                 g_non_spec = g.index_select(1, non_spec_token_indx)
@@ -1155,7 +1164,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 beta_fla = beta_non_spec
                 if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
                     beta_fla = b.unsqueeze(0)
-                    if has_spec_decode:
+                    if prefix is not None:
+                        beta_fla = beta_fla[:, prefix:]
+                    elif has_spec_decode:
                         beta_fla = beta_fla.index_select(1, non_spec_token_indx)
                     if split_non_spec:
                         beta_fla = beta_fla[:, num_decode_tokens:]
@@ -1264,7 +1275,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_non_spec, last_recurrent_state = None, None
 
         # 3. Merge core attention output
-        if has_spec_decode and core_attn_out_non_spec is not None:
+        if prefix is not None:
+            core_attn_out[:prefix] = core_attn_out_spec.squeeze(0)
+            core_attn_out[prefix:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+        elif has_spec_decode and core_attn_out_non_spec is not None:
             merged_out = torch.empty(
                 (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
                 dtype=core_attn_out_non_spec.dtype,
