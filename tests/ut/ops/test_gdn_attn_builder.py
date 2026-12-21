@@ -3026,6 +3026,11 @@ def test_adaptive_mixed_prefix_uses_total_not_per_request_host_lengths(ordered, 
         num_decode_draft_tokens_cpu=torch.tensor([3 if n == 2 else -1 for n in lengths]),
         num_actual_reqs=3,
     )
-    assert metadata.spec_decode_metadata.spec_prefix_tokens == (4 if ordered and not adaptive_fla else None)
+    spec = metadata.spec_decode_metadata
+    assert spec.spec_prefix_tokens == (4 if ordered else None)
+    assert spec.use_native_2d_state_indices is adaptive_fla
+    if adaptive_fla:
+        assert spec.actual_seq_lengths.tolist() == [0, 1, 3]
+        assert metadata.spec_state_indices_tensor.ndim == 2
     assert metadata.spec_query_start_loc.tolist() == [0, 1, 4]
     assert metadata.spec_token_indx.tolist() == ([0, 1, 2, 3] if ordered else [0, 6, 7, 8])

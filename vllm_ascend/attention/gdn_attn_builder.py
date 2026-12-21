@@ -1024,6 +1024,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_sequence_masks_cpu: torch.Tensor | None = None
         spec_sequence_indices: torch.Tensor | None = None
         non_spec_sequence_indices: torch.Tensor | None = None
+        adaptive = False
         if not self.use_spec_decode or num_decode_draft_tokens_cpu is None:
             spec_sequence_masks = None
             num_spec_decodes = 0
@@ -1337,14 +1338,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec = attn_metadata.spec_decode_metadata
         if (
             spec is not None
-            and spec.use_upstream_conv
+            and self._USE_COMMON_KERNEL_METADATA
+            and adaptive
             and num_prefills
             and spec_sequence_masks_cpu is not None
             and spec_sequence_masks_cpu[:num_spec_decodes].all()
             and 0 < num_spec_decode_tokens < m.num_actual_tokens
             and attn_metadata.spec_token_indx.numel() == num_spec_decode_tokens
         ):
-            # AV can move drafts within this prefix. Only its total length
+            # Both FLA and Triton use device offsets within the prefix. Only its total length
             # (actual tokens minus prefill tokens) is fixed on the host.
             spec.spec_prefix_tokens = num_spec_decode_tokens
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
