@@ -28,7 +28,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
-@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "prefix"])
+@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "prefix", "fla_prefix"])
 @pytest.mark.parametrize("backend", ["a5", "a2", "a3", "missing_fla", "other_device", "fp16"])
 def test_chunk32_raw_beta_routing(batch_kind, backend):
     """A5 FLA uses raw beta; other paths keep processed beta, including mixed/spec tokens."""
@@ -36,18 +36,19 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     layer.dt_bias.fill_(1.75)
     layer.A_log.fill_(0.5)
     metadata = _make_mixed_metadata()
-    total = 5 if batch_kind in ("spec", "prefix") else 3
+    prefix = batch_kind in ("prefix", "fla_prefix")
+    total = 5 if batch_kind == "spec" or prefix else 3
     prefill_tokens = torch.tensor([1, 2] if batch_kind == "mixed" else list(range(total)))
     decode_tokens = torch.tensor([0]) if batch_kind == "mixed" else None
     if batch_kind != "mixed":
         metadata.num_decodes = metadata.num_decode_tokens = 0
-        if batch_kind in ("spec", "prefix"):
-            decode_tokens = torch.tensor([0, 1] if batch_kind == "prefix" else [0, 2])
-            prefill_tokens = torch.tensor([2, 3, 4] if batch_kind == "prefix" else [1, 3, 4])
+        if batch_kind == "spec" or prefix:
+            decode_tokens = torch.tensor([0, 1] if prefix else [0, 2])
+            prefill_tokens = torch.tensor([2, 3, 4] if prefix else [1, 3, 4])
             metadata.spec_sequence_masks = torch.tensor([True, False])
             metadata.spec_token_indx = decode_tokens
             metadata.non_spec_token_indx = prefill_tokens
-            metadata.spec_state_indices_tensor = torch.tensor([0, 0], dtype=torch.int32)
+            metadata.spec_state_indices_tensor = torch.tensor([[0, 0]], dtype=torch.int32)
             metadata.num_spec_decodes = 1
             metadata.num_spec_decode_tokens = 2
             metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
@@ -59,7 +60,8 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
                 actual_seq_lengths=torch.tensor([0, 2], dtype=torch.int32),
                 use_upstream_conv=batch_kind == "prefix",
                 use_upstream_recurrent=batch_kind == "prefix",
-                spec_prefix_tokens=2 if batch_kind == "prefix" else None,
+                use_native_2d_state_indices=batch_kind == "fla_prefix",
+                spec_prefix_tokens=2 if prefix else None,
             )
         metadata.prefill_query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
         conv_meta = metadata.non_spec_prefill_metadata.causal_conv1d
@@ -134,7 +136,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         }
         for name, kwargs in replacements.items():
             mocks[name] = stack.enter_context(patch(f"vllm_ascend.attention.gdn.{name}", **kwargs))
-        if batch_kind == "prefix":
+        if prefix:
             stack.enter_context(
                 patch.object(torch.Tensor, "index_copy_", side_effect=AssertionError("unexpected scatter"))
             )
@@ -162,6 +164,9 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     else:
         mocks["recurrent_gated_delta_rule"].assert_called_once()
         decode = mocks["recurrent_gated_delta_rule"].call_args.kwargs
+        if batch_kind == "fla_prefix":
+            assert decode["ssm_state_indices"] is metadata.spec_state_indices_tensor
+            assert decode["actual_seq_lengths"].tolist() == [0, 2]
         torch.testing.assert_close(decode["beta"], expected_beta[decode_tokens])
         torch.testing.assert_close(decode["g"], expected_g[decode_tokens])
     torch.testing.assert_close(output[:total], packed[:total, 4:].reshape(total, 1, 2))
@@ -732,6 +737,7 @@ def test_prefill_gathers_only_selected_rows_from_padded_state(padded_state) -> N
         "decode",
         "spec",
         "spec_short_native",
+        "spec_fla_prefix",
         "mixed",
         "spec_fallback",
         "spec_eight",
@@ -761,7 +767,8 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     _pack_conv_weights(layer.conv1d)
     layer.kv_cache = (torch.zeros(4, 1, 384), torch.zeros(4, 1, 128, 128))
     meta = _make_mixed_metadata()
-    tokens = 3 if mode in ("mixed", "spec_short_native") else 2 * query_len if is_spec else 4
+    native_2d = mode in ("spec_short_native", "spec_fla_prefix")
+    tokens = 3 if mode == "mixed" or native_2d else 2 * query_len if is_spec else 4
     if is_spec:
         layer.kv_cache = (torch.zeros(2, 1, 384), torch.zeros(2 * query_len, 1, 128, 128))
     if mode != "mixed":
@@ -782,8 +789,19 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
             ),
             actual_seq_lengths=torch.tensor([0, query_len, tokens - query_len], dtype=torch.int32),
             use_upstream_recurrent=mode == "spec_fallback",
-            use_native_2d_state_indices=mode == "spec_short_native",
+            use_native_2d_state_indices=native_2d,
         )
+    if mode == "spec_fla_prefix":
+        # Two verification rows of lengths [2, 1], then one prefill of length 2.
+        meta.spec_decode_metadata.spec_prefix_tokens = tokens
+        meta.spec_sequence_masks = torch.tensor([True, True, False])
+        meta.num_prefills, meta.num_prefill_tokens = 1, 2
+        conv = meta.non_spec_prefill_metadata.causal_conv1d
+        conv.query_start_loc = meta.prefill_query_start_loc
+        conv.cache_indices = conv.cache_indices[1:]
+        conv.initial_state_mode = conv.initial_state_mode[1:]
+        tokens += meta.num_prefill_tokens
+        meta.num_actual_tokens = tokens
     if use_recovery:
         layer.kv_cache = (*layer.kv_cache, torch.empty(1))
         meta.spec_sequence_masks = None
@@ -914,7 +932,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     fallback.assert_not_called()
     assert len(calls) == 1
     q, k, kwargs = calls[0]
-    n = 1 if mode == "mixed" else tokens
+    n = 1 if mode == "mixed" else meta.num_spec_decode_tokens if is_spec else tokens
     torch.testing.assert_close(q, packed[:n, :128].reshape(n, 1, 128))
     torch.testing.assert_close(k, packed[:n, 128:256].reshape(n, 1, 128))
     torch.testing.assert_close(kwargs["g"], a[:n])
@@ -923,16 +941,16 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     for flag in ("use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel"):
         assert kwargs[flag] is True
     if is_spec:
-        if mode == "spec_short_native":
+        if native_2d:
             assert kwargs["ssm_state_indices"] is meta.spec_state_indices_tensor
         else:
             torch.testing.assert_close(kwargs["ssm_state_indices"], torch.arange(tokens, dtype=torch.int32))
         torch.testing.assert_close(kwargs["num_accepted_tokens"], torch.tensor([1, 2], dtype=torch.int32))
-    if mode == "mixed":
+    if mode in ("mixed", "spec_fla_prefix"):
         gate.assert_called_once()
-        torch.testing.assert_close(gate.call_args.args[1], a[1:])
-        torch.testing.assert_close(chunk.call_args.kwargs["g"], a[1:].unsqueeze(0).float() + 10)
-        torch.testing.assert_close(chunk.call_args.kwargs["beta"], b[1:].unsqueeze(0) + 20)
+        torch.testing.assert_close(gate.call_args.args[1], a[n:])
+        torch.testing.assert_close(chunk.call_args.kwargs["g"], a[n:].unsqueeze(0).float() + 10)
+        torch.testing.assert_close(chunk.call_args.kwargs["beta"], b[n:].unsqueeze(0) + 20)
     else:
         gate.assert_not_called()
         chunk.assert_not_called()
