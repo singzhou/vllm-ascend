@@ -26,6 +26,33 @@ def _init_checkpoint_prefill_ops() -> None:
     )
 
 
+@pytest.mark.usefixtures("_init_checkpoint_prefill_ops")
+@pytest.mark.parametrize("heads", [3, 6])
+def test_chunk_output_reads_each_head_and_chunk_state(heads):
+    # Two packed sequences of 15 and 66 tokens produce three chunks.
+    # With three heads a task pair crosses a sequence boundary and the last pair is incomplete.
+    dim = 128
+    chunk_lengths = torch.tensor([15, 64, 2])
+    tags = torch.arange(1, heads * 3 + 1, dtype=torch.bfloat16).view(1, heads, 3, 1)
+    h = tags.unsqueeze(-1).expand(-1, -1, -1, dim, dim).contiguous()
+    q = torch.ones(1, heads, 81, dim, dtype=torch.bfloat16, device="npu")
+
+    # With zero keys and decay, (Q @ H) / dim returns the exact tag of each state.
+    actual = torch.ops._C_ascend.chunk_fwd_o_vllm(
+        q,
+        torch.zeros_like(q),
+        torch.zeros_like(q),
+        h.to("npu"),
+        1.0 / dim,
+        g=torch.zeros(1, heads, 81, device="npu", dtype=torch.float32),
+        cu_seqlens=(0, 15, 81),
+        chunk_indices=(0, 0, 1, 0, 1, 1),
+        chunk_size=64,
+    )
+    expected = tags.repeat_interleave(chunk_lengths, dim=2).expand(-1, -1, -1, dim)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_internal_state_matches_cache_roundtrip(cache_dtype):
     torch.manual_seed(17)

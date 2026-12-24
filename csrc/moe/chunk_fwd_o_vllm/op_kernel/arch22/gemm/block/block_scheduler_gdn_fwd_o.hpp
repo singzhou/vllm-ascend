@@ -69,7 +69,6 @@ struct BlockSchedulerGdnFwdO {
     uint32_t headGroups;
 
     bool isRunning;
-    bool processNewTask {true};
     bool firstLoop {true};
     bool lastLoop {false};
     GDNFwdOOffsets offsets[PING_PONG_STAGES];
@@ -77,9 +76,8 @@ struct BlockSchedulerGdnFwdO {
 
     uint32_t vIdx;
     uint32_t batchIdx;
-    uint32_t baseHeadIdx;
     uint32_t chunkIdx;
-    uint32_t headInnerIdx;
+    uint32_t stageOffset{0};
     uint32_t vHeadIdx;
     uint32_t kHeadIdx;
     uint32_t shapeBatchIdx;
@@ -139,25 +137,26 @@ struct BlockSchedulerGdnFwdO {
 
     CATLASS_DEVICE
     void InitTask() {
-        if (processNewTask) {
-            if (unlikely(taskIdx >= taskNum)) {
-                isRunning = false;
-            }
-            vIdx = taskIdx / (shapeBatch * numChunks * vNumHead);
-            shapeBatchIdx = (taskIdx - vIdx * shapeBatch * numChunks * vNumHead) / (numChunks * vNumHead);
-            chunkIdx = (taskIdx - vIdx * shapeBatch * numChunks * vNumHead - shapeBatchIdx * numChunks * vNumHead) / vNumHead;
-            baseHeadIdx = taskIdx % vNumHead;
+        // A pair of consecutive tasks may straddle chunks when vNumHead is odd.
+        const uint32_t stageTask = taskIdx + stageOffset;
+        if (unlikely(stageTask >= taskNum)) {
+            isRunning = false;
+            // Drain the prior stage without reading metadata for a nonexistent task.
+            currStage = (currStage + 1) % PING_PONG_STAGES;
+            return;
+        }
+        vHeadIdx = stageTask % vNumHead;
+        if (stageOffset == 0 || vHeadIdx == 0) {
+            const uint32_t batchChunk = stageTask / vNumHead;
+            vIdx = batchChunk / (shapeBatch * numChunks);
+            shapeBatchIdx = (batchChunk / numChunks) % shapeBatch;
+            chunkIdx = batchChunk % numChunks;
             tokenBatchIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx) : 0;
             batchChunkIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx + 1) : chunkIdx;
             batchChunkStartIdx = chunkIdx - batchChunkIdx;
             tokenOffset = isVariedLen ? gmSeqlen.GetValue(tokenBatchIdx) : 0;
             batchTokens = isVariedLen ? (gmSeqlen.GetValue(tokenBatchIdx + 1) - tokenOffset) : seqlen;
-            headInnerIdx = 0;
-        } else {
-            headInnerIdx = (headInnerIdx + 1) % PING_PONG_STAGES;
         }
-        
-        vHeadIdx = baseHeadIdx + headInnerIdx;
         kHeadIdx = vHeadIdx / headGroups;
         uint64_t qkSeqBase = static_cast<uint64_t>(shapeBatchIdx) * kNumHead * seqlen
             + static_cast<uint64_t>(kHeadIdx) * seqlen
@@ -183,8 +182,8 @@ struct BlockSchedulerGdnFwdO {
         offsets[currStage].headIdx = vHeadIdx; 
         offsets[currStage].chunkIdx = chunkIdx; 
 
-        processNewTask = headInnerIdx == PING_PONG_STAGES - 1;
-        if (processNewTask) {
+        if (++stageOffset == PING_PONG_STAGES) {
+            stageOffset = 0;
             taskIdx += PING_PONG_STAGES * cubeCoreNum;
         }
         
