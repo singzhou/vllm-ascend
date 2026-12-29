@@ -130,6 +130,8 @@ class HardwareCapability(Enum):
     FP8_ATTENTION = auto()
     # Nano BF16 LI/SFA with per-vector E4M3 rounding emulated in FP32.
     NANO_SOFTWARE_INDEX_ROUNDING = auto()
+    # Nano BF16 LI/SFA can use the device-native E4M3 index-rounding path.
+    NANO_NATIVE_INDEX_ROUNDING = auto()
     # Gather and scatter GDP state without materializing strided hybrid pages.
     NANO_PACKED_GDP_STATE = auto()
     # Fused mapped-Host refill and sparse attention for packed C8 HiSparse decode.
@@ -467,6 +469,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.KDA_PCP_PACKED_OUTPUT,
     HardwareCapability.KDA_PCP_AGMM,
     HardwareCapability.NATIVE_INT8_SPARSE,
+    HardwareCapability.NANO_NATIVE_INDEX_ROUNDING,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,
     HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,

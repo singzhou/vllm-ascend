@@ -95,10 +95,12 @@ def _validate_model_config(model_config: ModelConfig) -> None:
         raise ValueError("Mistral 5 Nano requires nano_topk from its model config hook.")
 
     # Dense MQA covers all causal keys within Nano's top-k budget. A2/910B3
-    # uses the software E4M3 index-rounding path, while A5 uses native FP8.
+    # uses the software E4M3 path, while A3 and A5 use device-native rounding.
     profile = get_current_hardware_profile()
     if model_config.max_model_len > nano_topk and not (
-        is_950() or profile.supports(HardwareCapability.NANO_SOFTWARE_INDEX_ROUNDING)
+        is_950()
+        or profile.supports(HardwareCapability.NANO_NATIVE_INDEX_ROUNDING)
+        or profile.supports(HardwareCapability.NANO_SOFTWARE_INDEX_ROUNDING)
     ):
         raise ValueError("Sparse Mistral 5 Nano requires native or emulated E4M3 index rounding.")
 

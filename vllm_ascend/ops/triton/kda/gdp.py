@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Batched Householder updates for Mistral 5 Nano verification on A2."""
+"""Batched Householder updates for Mistral 5 Nano verification on Ascend."""
 
 import torch
 import torch.nn.functional as F
